@@ -66,7 +66,20 @@ Everyone per server in `/aisettings`. So:
 
 ## Tests
 
-`venv/bin/python -m pytest tests/`. Each test should name the specific failure
-it catches; there is no count target. Use real `Config` with temporary storage
-(see `tests/conftest.py`). Delete throwaway checks before handing off.
-`tests/test_architecture.py` enforces the import and ownership rules above.
+`venv/bin/python -m pytest tests/`. Use real `Config` with temporary storage
+(see `tests/conftest.py`); mock only external I/O. `tests/test_architecture.py`
+enforces the import and ownership rules above.
+
+- Add a test only after you have seen it fail on deliberately broken code.
+  Break the behaviour the natural way (invert the check, drop the call),
+  watch the test fail, then restore the source.
+- Its docstring names the breakage it catches (`"""Catches: ..."""`).
+- No tests for coverage or count. No schema, payload, constant or
+  forwarding checks; no tests that restate the implementation.
+- Never report a pass count as evidence. Show what the change does: the
+  command, what it did, what it printed.
+- Delete throwaway checks before handing off.
+
+Each retained test, the breakage that kills it and why it stays are in
+[the test audit](docs/TEST_AUDIT.md); policy detail is in
+[testing](docs/testing.md).

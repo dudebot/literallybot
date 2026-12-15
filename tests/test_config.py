@@ -12,6 +12,7 @@ def disk(config, name='global'):
 
 
 def test_mutating_a_loaded_list_then_setting_it_persists(config, config_factory):
+    """Catches: Config.set skipping the write when the value compares equal to a mutated reference."""
     config.set(7, 'admins', [1])
     config.flush()
     reopened = config_factory(Path(config.config_dir))
@@ -24,6 +25,7 @@ def test_mutating_a_loaded_list_then_setting_it_persists(config, config_factory)
 
 
 def test_failed_replace_preserves_disk_and_pending_write(config, monkeypatch):
+    """Catches: a failed write dropping the pending change, damaging the old file, or leaving a .tmp."""
     config.set_global('value', 'old')
     config.flush()
     config.set_global('value', 'new')
@@ -42,6 +44,7 @@ def test_failed_replace_preserves_disk_and_pending_write(config, monkeypatch):
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX file modes')
 def test_secret_modes_are_tightened_before_writing_even_a_stale_temp_file(
         tmp_path, config_factory, monkeypatch):
+    """Catches: the token written before the file is 0600, or the config directory left group/world readable."""
     directory = tmp_path / 'configs'
     directory.mkdir(mode=0o755)
     config = config_factory(directory)
@@ -65,14 +68,22 @@ def test_secret_modes_are_tightened_before_writing_even_a_stale_temp_file(
 
 
 def test_live_reload_survives_undecodable_file_and_picks_up_later_edit(config):
+    """Catches: a non-UTF-8 config file raising out of live reload, or edits to a loaded file not being reloaded."""
     # A UnicodeDecodeError used to escape the reload callback and stop the timer for good.
     path = Path(config.config_dir) / '7.json'
-    path.write_bytes(b'\xff\xfe not utf-8')
-    timer = config._reload_timer
-    timer.function()
-    assert config._reload_timer is not timer
-    assert config.get(7, 'admins') is None
-    path.write_text(json.dumps({'admins': [1]}), encoding='utf-8')
-    os.utime(path, (path.stat().st_mtime + 5,) * 2)
-    config._reload_timer.function()
+
+    stamps = iter(range(10, 100, 10))
+
+    def edit(content):
+        # Strictly newer mtimes: reload only rereads files that changed.
+        path.write_bytes(content)
+        os.utime(path, (path.stat().st_mtime + next(stamps),) * 2)
+        config._reload_timer.function()
+
+    edit(json.dumps({'admins': [1]}).encode())
     assert config.get(7, 'admins') == [1]
+    timer = config._reload_timer
+    edit(b'\xff\xfe not utf-8')
+    assert config._reload_timer is not timer
+    edit(json.dumps({'admins': [2]}).encode())
+    assert config.get(7, 'admins') == [2]

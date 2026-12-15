@@ -40,6 +40,7 @@ def environment(config):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('slash', [False, True])
 async def test_real_command_exception_survives_regex_and_unknown_toggle(config, slash):
+    """Catches: a shortcut regex or the unknown-command toggle swallowing a real command crash."""
     bot, ctx, ix, channels = environment(config)
     config.set_global('error_logging', {'default_channel': 20, 'log_unknown_commands': False})
     bot.cogs['RNG'] = RNG(bot)
@@ -52,7 +53,8 @@ async def test_real_command_exception_survives_regex_and_unknown_toggle(config, 
         await eh.handle_app_command_error(bot, ix, error)
     else:
         await eh.handle_command_error(bot, ctx, error)
-    embed = channels[20].send.call_args.kwargs['embed']
+    channels[20].send.assert_awaited_once()
+    embed = channels[20].send.await_args.kwargs['embed']
     fields = {f.name: f.value for f in embed.fields}
     assert 'RuntimeError' in fields['Error Type']
     assert 'real dice bug' in fields['Traceback']

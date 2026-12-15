@@ -2,6 +2,10 @@
 
 A non-loopback bind must not turn FastMCP's Host check off, and a concrete
 LAN address must work with only MCP_OPS_HOST.
+
+Catches: bearer check dropped or comparing nothing (a wrong or missing token
+gets in); DNS-rebinding protection off (a foreign Host or Origin gets in);
+the bind address missing from the allowlist (LAN clients get 421).
 """
 import json
 from types import SimpleNamespace as NS
@@ -54,6 +58,7 @@ async def _request(client, url, token):
 
 @pytest.mark.asyncio
 async def test_concrete_lan_bind_allows_that_host_and_requires_bearer(config, monkeypatch):
+    """Catches: a wrong or missing bearer token accepted, Host/Origin checking off, or the bind address refused."""
     for name in (mcp_server.HOST_ENV_VAR, mcp_server.TRUSTED_HOSTS_ENV_VAR):
         monkeypatch.delenv(name, raising=False)
     assert mcp_server.resolve_host() == "127.0.0.1"
@@ -67,6 +72,8 @@ async def test_concrete_lan_bind_allows_that_host_and_requires_bearer(config, mo
         assert local.status_code == 200
         denied = await _request(client, f"http://{LAN}:8765/mcp", None)
         assert denied.status_code == 401
+        forged = await _request(client, f"http://{LAN}:8765/mcp", "not-the-token")
+        assert forged.status_code == 401
         wrong = await _request(client, "http://evil.example:8765/mcp", "test-token")
         assert wrong.status_code == 421
         headers = _headers("test-token")

@@ -19,7 +19,12 @@ or cog-to-cog imports, Cog classes and Discord feature declarations live in
 
 Committed tests need obvious production value: a concrete failure in a
 supported code path and a result that identifies what actually broke.
-"It could regress" is not enough. A feature or bug fix does not call for
+"It could regress" is not enough. A test is committed only after it has
+been seen failing on deliberately broken source, and its docstring names
+that breakage (`"""Catches: ..."""`). A passing count is never evidence
+that anything works. [TEST_AUDIT.md](TEST_AUDIT.md) records the mutation
+that kills each retained test; `docs/test-audit/run_mutations.py` reruns
+them. A feature or bug fix does not call for
 adding permanent tests by default. There is no count target.
 
 Task-specific simulations and model-response/request experiments are

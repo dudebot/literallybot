@@ -9,6 +9,11 @@ from cogs.media import Media
 @pytest.fixture
 def library(tmp_path, monkeypatch, config):
     monkeypatch.chdir(tmp_path)
+
+    def network(*args, **kwargs):
+        raise AssertionError('download reached the network')
+    monkeypatch.setattr('cogs.media.requests.get', network)
+    monkeypatch.setattr('cogs.media.yt_dlp.YoutubeDL', network)
     cog = Media(NS(config=config))
     guild = NS(id=17, name='Example')
     directory = tmp_path / 'media' / '17'
@@ -18,8 +23,10 @@ def library(tmp_path, monkeypatch, config):
 
 
 def test_unsafe_names_cannot_download_or_resolve_other_files(library, tmp_path):
+    """Catches: a media name with a path separator or yt-dlp template reaching the download step."""
     cog, guild, directory = library
-    outside = tmp_path / 'keep.mp3'
+    # Where '../keep' from media/17/ would land.
+    outside = directory.parent / 'keep.mp3'
     outside.write_bytes(b'outside')
     own = directory / 'keep.mp3'
     own.write_bytes(b'library')

@@ -11,6 +11,7 @@ from cogs.reminders import Reminders
 
 @pytest.mark.asyncio
 async def test_due_reminder_survives_transient_failure_and_is_dropped_on_forbidden(config):
+    """Catches: a Discord 5xx dropping a due reminder, or a Forbidden user retried forever."""
     # Any send exception used to drop the reminder, so a Discord 5xx lost it for good.
     row = {"user_id": 1, "timestamp": 0, "text": "check the oven", "delay": 600}
     config.set(None, "reminders", [row])

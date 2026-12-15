@@ -11,6 +11,7 @@ from core.cog_discovery import list_cog_modules
 
 @pytest.mark.asyncio
 async def test_danbooru_service_enforces_rating_on_query_and_response(config, monkeypatch):
+    """Catches: a SFW channel query without rating:general, or a non-general post returned anyway."""
     import requests
     from urllib.parse import parse_qs, urlsplit
 
@@ -36,6 +37,7 @@ async def test_danbooru_service_enforces_rating_on_query_and_response(config, mo
 
 
 def test_disabled_cogs_cannot_remove_the_recovery_surface(config, tmp_path, monkeypatch):
+    """Catches: disabled_cogs removing control/admin, or discovery importing feature modules."""
     monkeypatch.chdir(tmp_path)
     directory = tmp_path / 'cogs'
     directory.mkdir()

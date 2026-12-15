@@ -96,6 +96,7 @@ def _violations(source, path):
 
 
 def test_services_and_cogs_do_not_depend_on_cogs():
+    """Catches: a core/ or cogs/ module importing a cog (AGENTS.md ownership rule)."""
     violations = []
     for path in _runtime_sources():
         # bot.py is the composition root and may wire cogs together.
@@ -107,6 +108,7 @@ def test_services_and_cogs_do_not_depend_on_cogs():
 
 
 def test_feature_declarations_belong_to_cogs():
+    """Catches: a command, listener, task or @op declared outside an owning cog."""
     violations = []
     for path in _runtime_sources():
         _, declarations = _violations(path.read_text(encoding="utf-8"), path)

@@ -27,6 +27,7 @@ async def trap(discord_environment, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_cleanup_bounds_threads_dedup_and_inaccessible_history(trap, monkeypatch):
+    """Catches: cleanup deleting other members' messages, widening its window, scanning a thread twice, missing archived or active threads, or hiding unreadable channels."""
     cog, guild, member = trap
     now = discord.utils.utcnow()
     start = now - timedelta(minutes=7)
@@ -35,6 +36,9 @@ async def test_cleanup_bounds_threads_dedup_and_inaccessible_history(trap, monke
     old = NS(id=203, author=member, created_at=start - timedelta(seconds=1), delete=AsyncMock())
     future = NS(id=204, author=member, created_at=now + timedelta(seconds=1), delete=AsyncMock())
     threaded = NS(id=205, author=member, created_at=own.created_at, delete=AsyncMock())
+    in_archive = NS(id=206, author=member, created_at=own.created_at, delete=AsyncMock())
+    in_active = NS(id=207, author=member, created_at=own.created_at, delete=AsyncMock())
+    by_channel = {10: [own, other, old, future], 90: [threaded], 92: [in_archive], 93: [in_active]}
     scanned = []
 
     async def history(channel, **kwargs):
@@ -42,17 +46,22 @@ async def test_cleanup_bounds_threads_dedup_and_inaccessible_history(trap, monke
         assert kwargs['after'] == start and kwargs['before'] == now
         if channel.id == 11:
             raise discord.Forbidden(NS(status=403, reason='Forbidden'), 'No access')
-        for candidate in [own, other, old, future] if channel.id == 10 else [threaded] if channel.id == 90 else []:
+        for candidate in by_channel.get(channel.id, []):
             # External Discord history honors these query boundaries.
             if kwargs['after'] < candidate.created_at < kwargs['before']:
                 yield candidate
 
-    async def thread_history(**kwargs):
-        async for candidate in history(thread, **kwargs):
-            yield candidate
+    def make_thread(thread_id):
+        async def thread_history(**kwargs):
+            async for candidate in history(made, **kwargs):
+                yield candidate
+        made = NS(id=thread_id, archive_timestamp=now, created_at=now - timedelta(days=100),
+                  history=thread_history, permissions_for=lambda _: discord.Permissions.all())
+        return made
 
-    thread = NS(id=90, archive_timestamp=now, created_at=now - timedelta(days=100),
-                history=thread_history, permissions_for=lambda _: discord.Permissions.all())
+    # 90 is listed both as archived and active (scanned once); 92 only in
+    # archives and 93 only among active threads, so each discovery path counts.
+    thread, archived_only, active_only = make_thread(90), make_thread(92), make_thread(93)
     expired = NS(id=91, archive_timestamp=start - timedelta(seconds=1))
     queried = []
 
@@ -60,17 +69,23 @@ async def test_cleanup_bounds_threads_dedup_and_inaccessible_history(trap, monke
         queried.append((channel.id, kwargs.get('private', False)))
         if channel.id == 10:
             yield thread
+            yield archived_only
             yield expired
 
     monkeypatch.setattr(discord.TextChannel, 'history', history)
     monkeypatch.setattr(discord.TextChannel, 'archived_threads', archives)
-    monkeypatch.setattr(discord.Guild, 'active_threads', AsyncMock(return_value=[thread]))
+    monkeypatch.setattr(discord.Guild, 'active_threads', AsyncMock(return_value=[thread, active_only]))
     message = NS(id=101, guild=guild, channel=guild.get_channel(10), author=member,
                  created_at=now, delete=AsyncMock())
     deleted, failures = await cog._cleanup(message, 7, before=now)
-    assert deleted == 3 and failures == ['history 11: Forbidden']
+    assert deleted == 5 and failures == ['history 11: Forbidden']
     assert scanned.count(90) == 1 and 91 not in scanned
     assert (10, False) in queried and (10, True) in queried
+    message.delete.assert_awaited_once()
+    own.delete.assert_awaited_once()
+    threaded.delete.assert_awaited_once()
+    in_archive.delete.assert_awaited_once()
+    in_active.delete.assert_awaited_once()
     other.delete.assert_not_awaited()
     old.delete.assert_not_awaited()
     future.delete.assert_not_awaited()
@@ -82,4 +97,4 @@ async def test_cleanup_bounds_threads_dedup_and_inaccessible_history(trap, monke
     # still identify incomplete coverage instead of silently claiming success.
     monkeypatch.setattr(discord.TextChannel, 'permissions_for', lambda *a: discord.Permissions.none())
     _, failures = await cog._cleanup(message, 7, before=now)
-    assert any('missing View Channel' in failure for failure in failures)
+    assert any(failure.startswith('history 10: missing View Channel') for failure in failures)
