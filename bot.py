@@ -164,14 +164,10 @@ async def on_ready():
 
     # on_ready refires on reconnect — only sync the command tree once per
     # process (Control's !sync command handles manual re-syncs).
-    # Global first (what DMs see), then copy onto each guild so a deleted
-    # or re-permissioned command doesn't linger as a stale guild copy.
+    # Guild copies shadow global commands and can outlive a release.
     if not getattr(bot, "_synced", False):
         try:
             await bot.tree.sync()
-            for guild in bot.guilds:
-                bot.tree.copy_global_to(guild=guild)
-                await bot.tree.sync(guild=guild)
             bot._synced = True
         except Exception:
             logger.error("Slash command sync failed; run !sync to retry.",

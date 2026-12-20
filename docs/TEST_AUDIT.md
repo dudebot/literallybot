@@ -145,3 +145,10 @@ Outcome, by test, is in each reason column ("Codex: ..."). In short:
   current source where the right behaviour was unclear.
 - **No fixture was removed.** `tool_telemetry_dir` is autouse and keeps
   telemetry writes out of the checkout even for tests that never name it.
+
+### Chat mirrors
+
+- `test_routes` failed when the duplicate check was dropped. It exercises two
+  sources sharing one destination and guards against relaying bot output.
+- `test_access` failed when the target send permission check was removed.
+  It prevents a read-only member from using a relay to post there.

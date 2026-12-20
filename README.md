@@ -118,7 +118,8 @@ slash commands, hidden from members without Manage Messages.
 | `/cogs`, `!disable <cog>`, `!enable <cog>`, `!list_cogs` | Switch features off or on for this deployment (applies on restart) |
 | `/config` | Edit global settings |
 | `!restart` (`!kys`, `!shutdown`) | Exit cleanly; your service manager starts it again |
-| `!sync` | Re-sync slash commands |
+| `/chatmirror` | Pick source and target servers and channels, then Save. All four start here. Select a saved pair to remove it. |
+| `!sync` | Publish slash commands globally (automatic at startup). Use `!sync clean` once per server to remove old copies. |
 | `!cleanup …` | Bulk-delete messages (below) |
 | `!backupchannel`, `!migratehere`, `!downloadbundleassets` | Export a channel and replay it elsewhere |
 

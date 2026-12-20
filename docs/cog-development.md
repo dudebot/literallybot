@@ -754,3 +754,13 @@ with stronger atomic lifecycle requirements must enforce them at mutation.
 `LLMClient.run_agent(max_retries=0)` optionally disables SDK transport retries.
 Omitting the override preserves SDK defaults; it does not change Agent
 validation retries. The shared runner forwards it to the main run and the fallback.
+
+## Panel conventions
+
+Use the same short noun for the slash command and hidden prefix fallback.
+Open settings privately. Start with the current server and channel, label
+each choice by its purpose and show the effective selection above the controls.
+Selecting an item previews it. Use **Save** to apply changes, **Remove** for
+a saved item and **List** to review existing settings. Disable actions that
+cannot succeed. Recheck access on submission and explain how to correct a
+rejected choice. Show the resulting state in the same panel.
