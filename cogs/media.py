@@ -24,7 +24,7 @@ import requests
 from core.error_handler import register_error_whitelist_hook, unregister_error_whitelist_hook
 from core.media_library import guild_media_dir, guild_media_files, safe_media_directory
 from core.ops import OpParam, OpScope, ParamKind, op
-from core.panels import InvokerOnlyView, panel_slash_pin
+from core.panels import InvokerOnlyView, panel_slash_pin, select_page
 from core.permissions import is_admin
 
 _DOWNLOAD_TIMEOUT = (10, 15)  # connect/read inactivity, in seconds
@@ -483,13 +483,13 @@ class _FileSelect(discord.ui.Select):
         options = [
             discord.SelectOption(label=f[:100], value=f,
                                  default=(f == panel.selected))
-            for f in files[:25]
+            for f in select_page(panel, files)
         ]
         if not options:
             options = [discord.SelectOption(label="(no files)", value="_none")]
         placeholder = "Select a file to delete"
         if len(files) > 25:
-            placeholder += f" (first 25 of {len(files)})"
+            placeholder += f" (page {panel.select_index + 1} of {(len(files) + 24) // 25})"
         super().__init__(placeholder=placeholder, min_values=0, max_values=1,
                          options=options, disabled=not files, row=0)
 
@@ -579,7 +579,7 @@ class MediaView(InvokerOnlyView, discord.ui.View):
         )
         if files:
             lines = []
-            for f in files:
+            for f in files[self.select_index * 25:(self.select_index + 1) * 25]:
                 try:
                     size = _format_size(os.path.getsize(
                         self.cog._media_path(self.cog._guild_dir(self.guild), f)))

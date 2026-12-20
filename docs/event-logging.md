@@ -11,7 +11,7 @@ reports from loaded producers.
 
 ## Operator controls
 
-Open `/logsettings` → **Activity** (ephemeral), or its hidden, guild-only
+Open `/logsettings` → **Server events** (ephemeral), or its hidden, guild-only
 `!logsettings` prefix twin. Standard bot admins can configure this guild; callbacks
 recheck authorization. Select All event reports, a feature, or a category. The
 selector is paginated as registrations grow. Choose a destination, inherit its
@@ -25,7 +25,7 @@ Destination channels must belong to this guild and allow the bot to view and
 send. Routing and toggles are read on every delivery; no restart is needed.
 All event mentions are suppressed, including legacy welcome reports.
 
-The Server and Global tabs retain their existing error/denial settings. Activity
+The Server errors and All bot errors tabs retain their existing error/denial settings. Activity
 controls do not suppress mandatory errors or permission denials, change global
 error reporting, or inherit error destinations. The service logs delivery
 failures locally and never recursively sends an error report. A missing #log,
@@ -87,3 +87,13 @@ is split with `recursive_split`; Discord mentions are always disabled.
 Existing producer identifiers are `membership.join`, `membership.leave`,
 `activity.nickname`, `activity.voice`, and `honeypot.incident`. Existing voice
 exclusions (bots and channels whose names contain `Voice Chat`) remain intact.
+
+### Admin access
+
+Under **Server events**, choose **Admin access** for both categories.
+**Bot grants and removals** records successful admin commands run here,
+including the command, actor, recipient and channel. **Discord administrator
+changes** reports role assignments that change Administrator access, changes
+to the Administrator bit on roles, and ownership transfers. Removing one
+grant can leave another in effect. Use `!listadmins` to see the sources.
+Direct configuration edits, startup and DMs do not produce server events.

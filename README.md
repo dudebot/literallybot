@@ -107,7 +107,7 @@ slash commands, hidden from members without Manage Messages.
 | `/role add`, `/role delete`, `/role sync` | Reaction-role mappings |
 | `/counter enable\|disable` | Make a channel a counting channel |
 | `/honeypot` | A trap channel: posting there assigns a role and removes the poster's recent messages ([guide](docs/honeypot.md)) |
-| `/logsettings` | Where errors and activity logs go ([guide](docs/error-handling.md)) |
+| `/logsettings` | Server errors, server events (including admin changes), and all bot errors ([guide](docs/error-handling.md)) |
 | `!add_points`, `!set_points`, `!echo` | Adjust points; make the bot say something |
 
 **Superadmin**
@@ -116,7 +116,7 @@ slash commands, hidden from members without Manage Messages.
 |---------|--------------|
 | `/aisettings` (extra tabs) | Providers, models, API keys, the AI action whitelist, the MCP server |
 | `/cogs`, `!disable <cog>`, `!enable <cog>`, `!list_cogs` | Switch features off or on for this deployment (applies on restart) |
-| `/config` | Edit global settings |
+| `/config` | Edit global settings privately. `!config` opens in DMs. |
 | `!restart` (`!kys`, `!shutdown`) | Exit cleanly; your service manager starts it again |
 | `/chatmirror` | Pick source and target servers and channels, then Save. All four start here. Select a saved pair to remove it. |
 | `!sync` | Publish slash commands globally (automatic at startup). Use `!sync clean` once per server to remove old copies. |

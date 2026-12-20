@@ -247,7 +247,7 @@ same predicate takes two wrappers. Do not invent a third. The
   `if not is_admin(...)` is defense in depth, not the gate — `/help`
   cannot see it.
 - Bootstrap only: `!claimsuper` / `!claimadmin` have no decorator
-  (empty-list / Discord-admin-once). Everything else uses the decorator.
+  (verified application owner on empty list / Discord-admin-once). Everything else uses the decorator.
 - Never `@commands.has_permissions(administrator=True)` as the bot's admin
   concept. That is Discord's bit, caused a real lockout, and is not
   `is_admin`.

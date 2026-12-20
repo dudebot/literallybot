@@ -131,9 +131,10 @@ class LogSettingsView(InvokerOnlyView, discord.ui.LayoutView):
         if self.page == "global" and not self.is_super:
             self.page = "server"
         self.clear_items()
+        labels = {"server": "Server errors", "global": "All bot errors", "activity": "Server events"}
         tabs = []
-        for scope in (["server", "global", "activity"] if self.is_super else ["server", "activity"]):
-            button = discord.ui.Button(label=scope.title(), style=(
+        for scope in (["server", "activity", "global"] if self.is_super else ["server", "activity"]):
+            button = discord.ui.Button(label=labels[scope], style=(
                 discord.ButtonStyle.primary if scope == self.page else discord.ButtonStyle.secondary))
 
             async def switch(interaction, scope=scope):
@@ -160,7 +161,7 @@ class LogSettingsView(InvokerOnlyView, discord.ui.LayoutView):
                              "Not configured" if route == "default_channel" else
                              "No override (uses routing fallback)")
         body = (
-            f"## Log settings — {scope.title()}\n"
+            f"## Log settings — {labels[scope]}\n"
             + ("Reports from this server. Global reporting continues independently.\n" if scope == "server"
                else "Reports from every server and DMs. Only superadmins can change these settings.\n")
             + f"**Destination:** {f'<#{default}>' if default else 'Not configured'}\n"
@@ -247,14 +248,26 @@ class LogSettingsView(InvokerOnlyView, discord.ui.LayoutView):
         current = event_logging.route_settings(config, route)
         key = "default_channel" if route == "default" else "channel_id"
         destination = current.get(key)
+        parent = {}
+        if route.startswith("category:"):
+            feature = route.split(":")[1].split(".")[0]
+            parent = event_logging.route_settings(config, "feature:" + feature)
+        effective = destination or parent.get("channel_id") or config.get("default_channel")
+        channel = (self.guild.get_channel(effective) if effective else
+                   discord.utils.get(self.guild.text_channels, name="log"))
+        delivery = channel.mention if channel else "No destination available"
+        if not config.get("enabled", True) or not parent.get("enabled", True):
+            delivery = "Off at a higher level"
+        elif not current.get("enabled", True):
+            delivery = "Off"
         self.add_item(discord.ui.TextDisplay(
-            "## Log settings — Activity\n"
-            "Guild event reports from registered features. Error and permission-denial reporting uses Server/Global settings independently.\n"
+            "## Log settings — Server events\n"
+            "Track admin changes, joins, departures and other events here. Errors and denied commands have separate tabs.\n"
             f"**Selected:** {dict(available)[route]}\n"
             f"**Enabled here:** {'On' if current.get('enabled', True) else 'Off'}\n"
-            f"**Destination override:** {f'<#{destination}>' if destination else 'Default routing'}\n"
-            "Delivery requires All event reports, its feature, and its category to be On. "
-            "Routing: category → feature → all-event destination → #log. Mentions are suppressed."
+            f"**Delivery**  {delivery}\n"
+            "A category uses its feature’s channel unless you pick one here. "
+            "Features inherit the All event reports channel, which defaults to #log."
         ))
         choices = discord.ui.Select(placeholder="Choose feature or category", options=[
             discord.SelectOption(label=label[:100], value=value, default=value == route)

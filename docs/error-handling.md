@@ -188,12 +188,12 @@ The panel follows `/aisettings`: invoker-only, guild-only, bot-admin-gated, and
 Manage Messages pinned in the slash picker. Every interaction and modal submission
 rechecks current permissions.
 
-- **Server:** edit this server's destination and routes; optionally enable
+- **Server errors** edit this server's destination and routes; optionally enable
   **Command not found** reports (default off).
-- **Activity:** guild admins configure [registered event reports](event-logging.md),
+- **Server events** guild admins configure [registered event reports](event-logging.md),
   including membership/activity and honeypot. These controls are independent of
   error routing and cannot suppress exceptions or permission denials.
-- **Global:** superadmins only. Edit the destination for all servers and DMs,
+- **All bot errors** superadmins only. Edit the destination for all servers and DMs,
   its independent unknown-command toggle, and the 1–60 minute duplicate-alert
   interval modal (default 5). The panel cannot remove the global destination.
 - Select a route, then a text channel. **Reset route** removes an override.

@@ -5,7 +5,7 @@ from sys import version_info as sysv
 import sys
 import ast
 from pathlib import Path
-from core.panels import InvokerOnlyView, panel_slash_pin
+from core.panels import InvokerOnlyView, panel_slash_pin, select_page
 from core.permissions import is_superadmin
 from core.messages import safe_delete
 from core.cog_discovery import cog_name, list_cog_modules, protection_reason
@@ -207,12 +207,12 @@ class Control(commands.Cog):
     @commands.command(name="config", hidden=True)
     @commands.check(is_superadmin)
     async def config_panel(self, ctx):
-        """Open the global-config editor panel. Superadmin: global state must
-        be reachable regardless of the invoker's Discord permissions in
-        whatever server they happen to be standing in. Posts PUBLICLY and
-        enumerates config KEY NAMES — prefer /config (#76)."""
+        """Send the operator a private editor for global settings."""
         view = ConfigView(self, ctx.author)
-        view.message = await ctx.send(embed=view.render_embed(), view=view)
+        try:
+            view.message = await ctx.author.send(embed=view.render_embed(), view=view)
+        except discord.Forbidden:
+            await ctx.send("Enable direct messages or use /config.", delete_after=15)
 
     @commands.command(name='sync', hidden=True)
     @commands.check(is_superadmin)
@@ -250,7 +250,7 @@ class _CogSelect(discord.ui.Select):
     def __init__(self, panel: "CogsView"):
         self._panel = panel
         options = []
-        for name in panel.cog_names():
+        for name in select_page(panel, panel.cog_names()):
             state = panel.cog_state(name)
             options.append(discord.SelectOption(
                 label=name, value=name, description=(('Protected: ' + protection_reason(name)) if state == 'protected' else (panel.cog_description(name) or state))[:100],
@@ -258,7 +258,7 @@ class _CogSelect(discord.ui.Select):
         if not options:
             options = [discord.SelectOption(label="(no cogs)", value="_none")]
         super().__init__(placeholder="Select a feature cog", min_values=0,
-                         max_values=1, options=options[:25], row=0)
+                         max_values=1, options=options, row=0)
 
     async def callback(self, interaction: discord.Interaction):
         self._panel.selected = self.values[0] if self.values else None
@@ -402,7 +402,7 @@ class CogsView(InvokerOnlyView, discord.ui.View):
     def render_embed(self):
         marks = {"enabled": "✅", "disabled": "🚫", "protected": "🔒"}
         e = discord.Embed(
-            title="Cogs (bind at restart)",
+            title="Features · Restart to apply changes",
             description="Editing the global `disabled_cogs` list. 🚫 disabled "
                         "cogs stay on disk but are skipped by startup. "
                         "🔒 Recovery cogs are protected. The cog set is fixed at boot — toggles here change "
@@ -495,13 +495,13 @@ class _ConfigKeySelect(discord.ui.Select):
             discord.SelectOption(label=k[:100], value=k,
                                  description=panel.preview(k)[:100],
                                  default=(k == panel.selected))
-            for k in keys[:25]
+            for k in select_page(panel, keys)
         ]
         if not options:
             options = [discord.SelectOption(label="(no keys)", value="_none")]
         placeholder = "Select a key"
         if len(keys) > 25:
-            placeholder += f" (first 25 of {len(keys)})"
+            placeholder += f" (page {panel.select_index + 1} of {(len(keys) + 24) // 25})"
         super().__init__(placeholder=placeholder, min_values=0, max_values=1,
                          options=options, disabled=not keys, row=0)
 
@@ -611,7 +611,7 @@ class ConfigView(InvokerOnlyView, discord.ui.View):
             color=discord.Color.blurple(),
         )
         if keys:
-            lines = [f"`{k}` = {self.preview(k)[:80]}" for k in keys]
+            lines = [f"`{k}` = {self.preview(k)[:80]}" for k in keys[self.select_index * 25:(self.select_index + 1) * 25]]
             body = "\n".join(lines)
             e.add_field(name=f"Keys ({len(keys)})",
                         value=body[:1010] + ("\n… (more)" if len(body) > 1010 else ""),

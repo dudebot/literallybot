@@ -13,7 +13,7 @@ predicates.
 
 | Tier | Granted by | Stored in | Checked by |
 |------|-----------|-----------|-----------|
-| **Superadmin** | `!claimsuper` (first-come, once) or `!addsuperadmin` (by an existing superadmin) | `global.json` → `superadmins` (list of int user ids) | `is_superadmin(ctx)` |
+| **Superadmin** | `!claimsuper` (retry application owner setup) or `!addsuperadmin` (by an existing superadmin) | `global.json` → `superadmins` (list of int user ids) | `is_superadmin(ctx)` |
 | **Bot admin** | `!claimadmin` (needs Discord Administrator / guild owner, only if no admins exist yet) or `!addadmin` (by a superadmin or existing admin) | `<GUILD_ID>.json` → `admins` (list of int user ids) | `is_admin(ctx)` |
 | **Everyone** | default | — | no check |
 
@@ -250,7 +250,7 @@ does not change it. Do not publish the port or front it with a public proxy.
   re-seat ownership. The gate is re-checked **after** the `application_info()`
   await, because cogs are loaded before `on_ready` and a `!claimsuper` racing
   that window must not be silently overwritten. `!claimsuper` remains the
-  fallback when the application-info lookup fails.
+  retry when the application-info lookup fails. Only the verified owner receives the grant.
 - **Provider API keys** are entered through the `!aisettings` → Models &
   Providers key modal (superadmin-gated; a modal, never a slash parameter, so the
   key is never in a command log) and stored in `global.json` under

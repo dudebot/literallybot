@@ -152,3 +152,8 @@ Outcome, by test, is in each reason column ("Codex: ..."). In short:
   sources sharing one destination and guards against relaying bot output.
 - `test_access` failed when the target send permission check was removed.
   It prevents a read-only member from using a relay to post there.
+
+### Admin access
+
+- `test_owner_recovery` failed when recovery saved the caller instead of the verified owner.
+- `test_claim_audit` failed when the claim stopped reporting the permanent grant to the server log.

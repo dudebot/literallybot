@@ -97,3 +97,23 @@ class InvokerOnlyView:
             # Message deleted or otherwise unreachable — expiry is
             # best-effort; the controls are dead either way.
             pass
+
+
+def select_page(panel, items):
+    """Add navigation while rebuilding a panel with one 25-option select."""
+    last = max(0, (len(items) - 1) // 25)
+    page = panel.select_index = min(getattr(panel, "select_index", 0), last)
+    if last:
+        for label, offset in (("Previous", -1), ("Next", 1)):
+            button = discord.ui.Button(label=label, row=2,
+                                       disabled=not 0 <= page + offset <= last)
+
+            async def move(interaction, offset=offset):
+                panel.select_index = page + offset
+                panel.selected = None
+                panel.confirming = False
+                await panel.rerender(interaction)
+
+            button.callback = move
+            panel.add_item(button)
+    return items[page * 25:(page + 1) * 25]
