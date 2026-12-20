@@ -14,8 +14,6 @@ def validate(source, target, actor=None):
             raise ValueError("Select two available text channels.")
     if source.id == target.id:
         raise ValueError("Choose a different target channel.")
-    if source.is_nsfw() and not target.is_nsfw():
-        raise ValueError("An age-restricted source needs an age-restricted target.")
     for channel in (source, target):
         guild = channel.guild
         for member in ([guild.me, guild.get_member(actor)] if actor else [guild.me]):
@@ -108,11 +106,15 @@ class MirrorPanel(InvokerOnlyView, discord.ui.View):
     @discord.ui.button(label="Save", style=discord.ButtonStyle.success, row=4)
     async def save(self, interaction, button):
         try:
-            self.cog.add(*self.ids[1::2], self.invoker_id)
+            warn = self.cog.add(*self.ids[1::2], self.invoker_id)
         except ValueError as exc:
             await interaction.response.send_message(str(exc), ephemeral=True)
             return
         await self.refresh(interaction, "\nSaved.")
+        if warn:
+            await interaction.followup.send(
+                "Saved. This copies age-restricted posts into a channel without an age restriction.",
+                ephemeral=True)
 
     @discord.ui.button(label="Remove", style=discord.ButtonStyle.danger, row=4)
     async def remove(self, interaction, button):
@@ -137,11 +139,13 @@ class ChatMirror(commands.Cog):
         return self.bot.config.get_global("chat_mirrors", [])
 
     def add(self, source, target, actor):
-        validate(self.bot.get_channel(source), self.bot.get_channel(target), actor)
+        origin, destination = self.bot.get_channel(source), self.bot.get_channel(target)
+        validate(origin, destination, actor)
         routes = self.routes()
         if [source, target] in routes:
             raise ValueError("That mirror already exists.")
         self.bot.config.set_global("chat_mirrors", routes + [[source, target]])
+        return origin.is_nsfw() and not destination.is_nsfw()
 
     def remove(self, pair):
         self.bot.config.set_global("chat_mirrors", [p for p in self.routes() if p != pair])
