@@ -1,5 +1,4 @@
 import os, json
-import time
 from threading import Timer, Lock
 
 # Config files hold plaintext secrets (the Discord token since #83, provider
@@ -21,6 +20,18 @@ def _harden(path, mode):
         os.chmod(path, mode)
     except OSError:
         pass
+
+
+def _read_document(path):
+    """Startup and live reload both require an object keyed by setting name."""
+    try:
+        with open(path, encoding='utf-8') as stream:
+            data = json.load(stream)
+    except ValueError as exc:
+        raise ValueError(f"Config file {path} is not valid UTF-8 JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Config file {path} must contain a JSON object")
+    return data
 
 
 class Config:
@@ -47,12 +58,7 @@ class Config:
             if not fname.endswith('.json'):
                 continue
             path = os.path.join(self.config_dir, fname)
-            try:
-                with open(path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-            except ValueError as e:
-                raise ValueError(f"Config file {path} is not valid UTF-8 JSON: {e}") from e
-
+            data = _read_document(path)
             config_id = fname[:-5]  # Remove .json extension
             self._configs[config_id] = data
             # Track initial modification time
@@ -123,10 +129,10 @@ class Config:
             raise e
 
     def _schedule_save(self):
-        """Schedule a delayed save to batch writes"""
+        """Batch from the first edit so a busy guild cannot starve other saves."""
         with self._lock:
             if self._save_timer:
-                self._save_timer.cancel()
+                return
             self._save_timer = Timer(self._save_delay, self._timer_flush)
             self._save_timer.daemon = True  # Allow program to exit
             self._save_timer.start()
@@ -134,6 +140,8 @@ class Config:
     def _timer_flush(self):
         """Timer callback that acquires lock before flushing"""
         with self._lock:
+            # Even if a write fails, the next edit can schedule a fresh batch.
+            self._save_timer = None
             self._flush_all()
 
     def _flush_all(self):
@@ -145,7 +153,6 @@ class Config:
             for config_id in list(self._dirty_configs):
                 self._immediate_save(config_id)
                 self._dirty_configs.discard(config_id)
-        self._save_timer = None
 
     def flush(self):
         """Manually flush all pending writes"""
@@ -159,7 +166,8 @@ class Config:
         """All guild ids with a loaded config (guild configs are the
         digit-named files). The public enumeration API — callers must use
         this rather than reaching into the private storage dicts."""
-        return [int(cid) for cid in self._configs if cid.isdigit()]
+        with self._data_lock:
+            return [int(cid) for cid in self._configs if cid.isdigit()]
 
     def global_keys(self):
         """All keys currently present in the global config — the public
@@ -202,7 +210,8 @@ class Config:
     def has(self, ctx, key, scope='guild'):
         """Check if a config key exists in guild, user, or global scope"""
         config_id = self._resolve_config_id(ctx, scope)
-        return config_id in self._configs and key in self._configs[config_id]
+        with self._data_lock:
+            return key in self._configs.get(config_id, {})
 
     # Convenience methods for user configs
     def get_user(self, ctx, key, default=None):
@@ -305,8 +314,7 @@ class Config:
                 
                 if is_new or is_modified:
                     # Load the external changes
-                    with open(path, 'r', encoding='utf-8') as f:
-                        external_data = json.load(f)
+                    external_data = _read_document(path)
                     
                     # Merge with current config
                     self._merge_configs(config_id, external_data)

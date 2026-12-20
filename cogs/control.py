@@ -44,12 +44,7 @@ class Control(commands.Cog):
     @commands.command(name='list_cogs', hidden=True)
     @commands.check(is_superadmin)
     async def list_cogs(self, ctx):
-        """This command lists all the cogs in the `cogs/` directory.
-
-        Note:
-            This command can be used only from the bot owner.
-            This command is hidden from the help menu.
-        """
+        """List all features, including disabled ones."""
         self.logger.info(f"{ctx.author} invoked list_cogs")
         message = await ctx.send('Listing all cogs...')
         await safe_delete(ctx, self.logger)
@@ -68,19 +63,7 @@ class Control(commands.Cog):
     @commands.command(name='disable', hidden=True)
     @commands.check(is_superadmin)
     async def disable(self, ctx, *, cog: str):
-        """Add an optional cog to the global `disabled_cogs` list.
-
-        The deployment-level off switch: a disabled cog stays on disk but is
-        skipped by startup until re-enabled. Downstream forks use this to
-        carry upstream cogs without running them.
-
-        Writes config only — the cog set is fixed at boot (#86), so a
-        currently-loaded cog keeps running until the bot restarts.
-
-        Note:
-            This command can be used only from superadmins.
-            This command is hidden from the help menu.
-        """
+        """Disable a feature on the next restart."""
         self.logger.info(f"{ctx.author} (ID: {ctx.author.id}) invoked disable on {cog}")
         message = await ctx.send('Disabling...')
         await safe_delete(ctx, self.logger)
@@ -101,15 +84,7 @@ class Control(commands.Cog):
     @commands.command(name='enable', hidden=True)
     @commands.check(is_superadmin)
     async def enable(self, ctx, *, cog: str):
-        """Remove an optional cog from the global `disabled_cogs` list.
-
-        Writes config only — the cog set is fixed at boot (#86), so the cog
-        starts running at the next restart.
-
-        Note:
-            This command can be used only from superadmins.
-            This command is hidden from the help menu.
-        """
+        """Enable a feature on the next restart."""
         self.logger.info(f"{ctx.author} (ID: {ctx.author.id}) invoked enable on {cog}")
         message = await ctx.send('Enabling...')
         await safe_delete(ctx, self.logger)
@@ -137,13 +112,7 @@ class Control(commands.Cog):
     @commands.command(name='restart', aliases=['kys', 'shutdown'], hidden=True)
     @commands.check(is_superadmin)
     async def restart(self, ctx):
-        """This command restarts the bot (expects systemctl auto-restart).
-
-        Note:
-            This command can be used by superadmins only.
-            This command is hidden from the help menu.
-            Use 'restart' alias for cleaner command.
-        """
+        """Restart the bot and apply pending feature changes."""
         self.logger.info(f"{ctx.author} invoked shutdown")
 
         # Use different message based on the command used
@@ -163,7 +132,7 @@ class Control(commands.Cog):
             await message.edit(content=f'An error has occurred: {exc}', delete_after=20)
 
     @app_commands.command(name="cogs",
-                          description="Open the cog-management panel")
+                          description="Enable or disable features and restart the bot")
     @app_commands.guild_only()
     @panel_slash_pin()
     @app_commands.check(is_superadmin)
@@ -176,10 +145,10 @@ class Control(commands.Cog):
         view = CogsView(self, interaction.user)
         await interaction.response.send_message(
             embed=view.render_embed(), view=view, ephemeral=True)
-        view.message = None
+        view.message = await interaction.original_response()
 
     @app_commands.command(name="config",
-                          description="Open the global-config editor")
+                          description="Edit settings shared across all servers")
     @app_commands.guild_only()
     @panel_slash_pin()
     @app_commands.check(is_superadmin)
@@ -194,7 +163,7 @@ class Control(commands.Cog):
         view = ConfigView(self, interaction.user)
         await interaction.response.send_message(
             embed=view.render_embed(), view=view, ephemeral=True)
-        view.message = None
+        view.message = await interaction.original_response()
 
     @commands.command(name="cogs", hidden=True)
     @commands.check(is_superadmin)
@@ -217,7 +186,7 @@ class Control(commands.Cog):
     @commands.command(name='sync', hidden=True)
     @commands.check(is_superadmin)
     async def sync(self, ctx, scope: str = "global"):
-        """Publish globally or remove legacy copies on this server."""
+        """Publish globally, or use `!sync clean` to remove duplicate commands here."""
         scope = scope.lower()
         if scope not in {"global", "clean", "guild"}:
             await ctx.send("Use `!sync` to publish globally or `!sync clean` "
@@ -403,16 +372,17 @@ class CogsView(InvokerOnlyView, discord.ui.View):
         marks = {"enabled": "✅", "disabled": "🚫", "protected": "🔒"}
         e = discord.Embed(
             title="Features · Restart to apply changes",
-            description="Editing the global `disabled_cogs` list. 🚫 disabled "
-                        "cogs stay on disk but are skipped by startup. "
-                        "🔒 Recovery cogs are protected. The cog set is fixed at boot — toggles here change "
-                        "config only and take effect on the next restart.",
+            description="Changes apply to every server on the next restart.\n"
+                        "✅ Enabled · 🚫 Disabled · 🔒 Required",
             color=discord.Color.blurple(),
         )
+        names = self.cog_names()
+        start = self.select_index * 25
         lines = [f"{marks[self.cog_state(n)]} {n}"
                  + (" ⏳ *pending restart*" if self.is_pending(n) else "")
-                 for n in self.cog_names()]
-        e.add_field(name="Cogs", value="\n".join(lines)[:1024] or "*none*", inline=False)
+                 for n in names[start:start + 25]]
+        label = "Features" if len(names) <= 25 else f"Features {start + 1}–{min(start + 25, len(names))} of {len(names)}"
+        e.add_field(name=label, value="\n".join(lines)[:1024] or "*none*", inline=False)
         if self.selected:
             description = self.cog_description(self.selected)
             e.add_field(name=self.selected, value=description[:1024] or self.selected, inline=False)

@@ -17,10 +17,10 @@ configs/
 
 | Feature | Details |
 |---------|---------|
-| Write buffering | Saves are deferred until about 5 seconds after the latest write |
-| File replacement | Temp file + atomic rename on POSIX; Windows removes the old file before renaming |
+| Write buffering | The first change starts a five-second batch. Later edits join it without postponing the save. |
+| File replacement | Write a temporary file beside the original, then use `os.replace` |
 | Live reload | Polls every 2 seconds for external file changes |
-| External reload | A detected newer file replaces that scope's in-memory document; no per-key merge |
+| External reload | A valid newer file replaces the entire document for that scope |
 | Locking | Individual store operations and timer callbacks use locks; get/modify/set is not a transaction |
 
 ## API Reference
@@ -166,7 +166,7 @@ illustration; they are not real.)
 | `mcp_ops_enabled` | `bool` | `!aisettings` → MCP (🔌 toggle, superadmin) | The MCP server's on/off switch. Read at bot startup ⇒ restart-bound; absent ⇒ off (fail closed) |
 | `mcp_ops_token` | `str` | *no command surface* — hand-edit, or auto-generated | Bearer token for the MCP server. Config-first with an `MCP_OPS_TOKEN` env fallback; if the server is enabled with neither set, the bot generates one (`secrets.token_urlsafe(32)`) and writes it here. Never logged — read it out of `global.json` to connect a client |
 | `mcp_ops_port` | `int` | *no command surface* — hand-edit | Port for the MCP server (loopback by default; `MCP_OPS_HOST` selects the bind). Config-first, then `MCP_OPS_PORT`, then `8765`. Read at bot startup ⇒ restart-bound |
-| `error_logging` | `{default_channel?: int, category_channels?: {category: channel_id}, severity_channels?: {severity: channel_id}, log_unknown_commands?: bool, rate_limit_minutes?: int}` | `/logsettings` → Global (superadmin) | Global and guild destinations are independent; both receive errors/denials. Unknown prefix commands opt-in (default false). Global duplicate interval is 1–60 minutes (default 5). Category routes take priority; existing `command_error` is a fallback for new `command_denied` / `command_not_found` categories. See [error-handling.md](error-handling.md) |
+| `error_logging` | `{default_channel?: int, category_channels?: {category: channel_id}, severity_channels?: {severity: channel_id}, log_unknown_commands?: bool, rate_limit_minutes?: int}` | `/logsettings` → All bot errors (superadmin) | Global and guild destinations are independent; both receive errors/denials. Unknown prefix commands opt-in (default false). Global duplicate interval is 1–60 minutes (default 5). Category routes take priority; existing `command_error` is a fallback for new `command_denied` / `command_not_found` categories. See [error-handling.md](error-handling.md) |
 | `reminders` | `list[{user_id, timestamp, text, delay}]` | `!remindme` + snooze buttons | Deliberately ONE global list across all guilds/DMs, filtered by `user_id` on read. `delay` (original duration, seconds) scales the snooze options; legacy rows without it get static 10m/1h/1d |
 | `chat_mirrors` | Global list of [source channel ID, target channel ID] pairs | `/chatmirror` (superadmin) | New member messages only, including attachment links. No history, edits, deletions, bots, webhooks or threads. Saving an age-restricted source to an unrestricted target shows a private warning. Check the target audience before saving. For a deleted channel use `!chatmirror remove SOURCE_ID TARGET_ID`. |
 | `disabled_cogs` | `list[str]` bare lowercase cog names (e.g. `"gpt"`), never paths | `!cogs` panel, `!disable` / `!enable` | Deployment-level off switch: listed cogs stay on disk but are skipped by startup (filtered inside `core.cog_discovery.list_cog_modules`). Edits are config-only and bind at the next restart — the cog set is fixed at boot (#86). Only `control` and `admin` are exempt, with recovery reasons in `core.cog_discovery.PROTECTED_COGS`; folders do not grant protection. Filtering happens before feature import. Bare names survive folder moves; historical qualified names are normalized on read. How downstream forks carry upstream cogs without running them |
@@ -184,11 +184,11 @@ illustration; they are not real.)
 | `ai_tool_budget` | `int`, default 8 | `/aisettings` → Server config (4/8/12/16) | Action tool calls per chat turn, clamped to 1–16 on read. See [guild tool effort](#guild-tool-effort) |
 | `gpt_personality_data` | `{prompt: str}` | `!aisettings` → Personality modal | Guild persona for `!gpt` |
 | `ai_enabled` | `bool` | `!aisettings` → Server config (💬 toggle) | Per-guild AI kill switch. Absent ⇒ ON. Gates the mention/reply chat path only — the panel stays reachable to turn it back on. Chat is guild-only: DMs never answer |
-| `agent_ops_gate` | `{op_name: "off"\|"admin"\|"everyone"}` | `!aisettings` → ⚙ Server config, per-op select (**bot admin**) | The per-guild agent gate (`core/agent_gate`) under the global `agent_ops_whitelist`. For each whitelisted GUILD/SELF op a bot admin picks Off / Admin / Everyone; a missing or invalid entry is `"off"`. `off` withholds the op from everyone in that guild, `admin` offers it to bot admins only, `everyone` to any member. Ops declare no permission level. Off and whitelist revocation bind every actor, including superadmins, and are re-read at dispatch. Setting a `confirm_everyone` op to Everyone for the first time asks for a typed YES; the call path never checks that flag |
+| `agent_ops_gate` | `{op_name: "off"\|"admin"\|"everyone"}` | `!aisettings` → ⚙ Server config → Tool access (**bot admin**) | The per-guild agent gate (`core/agent_gate`) under the global `agent_ops_whitelist`. For each whitelisted GUILD/SELF op a bot admin selects Admin only or Everyone, or clears both for Off; a missing or invalid entry is `"off"`. `off` withholds the op from everyone in that guild, `admin` offers it to bot admins only, `everyone` to any member. Ops declare no permission level. Off and whitelist revocation bind every actor, including superadmins, and are re-read at dispatch. Setting a `confirm_everyone` op to Everyone for the first time asks for a typed YES; the call path never checks that flag |
 | `emoji_role_toggles` | `list[{channel_id, message_id, emoji, role_id}]` | `/role add\|delete\|sync` (setrole.py) | emoji is canonical str form (unicode char or `<:name:id>`); channel_id None = legacy-migrated entry pending `/role sync`; legacy nested-dict shape auto-migrates on first read |
-| `error_logging` | as global, except `rate_limit_minutes` is global-only | `/logsettings` → Server (admin) | Independent destination/routes and `log_unknown_commands` toggle; cannot disable global reporting |
+| `error_logging` | as global, except `rate_limit_minutes` is global-only | `/logsettings` → Server errors (admin) | Independent destination/routes and `log_unknown_commands` toggle; cannot disable global reporting |
 | `honeypot` | `{enabled: bool, channel_id: int, role_id: int, minutes: int, strip_all_other_roles: bool}` | `/honeypot`, `!honeypot`, `configure_honeypot` (admin) | Absent ⇒ disabled. One trap per guild; existing role/channel only. Minutes 0–10080 (default 10), stripping defaults false on each enable. Disable preserves saved settings and assigned roles. See [honeypot](honeypot.md) |
-| `event_logging` | `{enabled?: bool, default_channel?: int, features?: {feature_id: {enabled?: bool, channel_id?: int}}, categories?: {category_id: {enabled?: bool, channel_id?: int}}}` | `/logsettings` → Activity (admin) | Guild event reports only; absent ⇒ enabled with #log destination. Category → feature → default channel → #log. All parent/child toggles must be on. Registered features drive controls; unloaded-feature config is retained. Independent of mandatory `error_logging` routes. See [event logging](event-logging.md) |
+| `event_logging` | `{enabled?: bool, default_channel?: int, features?: {feature_id: {enabled?: bool, channel_id?: int}}, categories?: {category_id: {enabled?: bool, channel_id?: int}}}` | `/logsettings` → Server events (admin) | Guild event reports only; absent ⇒ enabled with #log destination. Category → feature → default channel → #log. All parent/child toggles must be on. Registered features drive controls; unloaded-feature config is retained. Independent of mandatory `error_logging` routes. See [event logging](event-logging.md) |
 | `auto_responses` | `list[{triggers: list[str], responses: list[str], match?: "full"\|"contains"\|"regex", auto_delete?: bool}]` | `!autoresponse` panel, `add_autoresponse` / `edit_autoresponse` ops | Per-guild canned replies. `match` (default `full`) = whole-message equality; `contains` = substring; `regex` = case-insensitive RE2 pattern, with at most 200 characters per pattern and 25 triggers per entry. RE2 matches in linear time and rejects lookarounds and backreferences. Save and runtime use shared validation; malformed entries are rejected or skipped. Responses are strings and picked uniformly. Regex triggers keep their case; other triggers are stored lowercased. `auto_delete` deletes the triggering message. Capped at 25 entries (panel dropdown limit). Absent/empty ⇒ cog inert. First match wins; `list_autoresponses` reports the positional index. Bot-authored messages are ignored |
 | `counting_channels` | `list[int]` | `!counter` / `/counter`, `configure_counter` op | Channels where members count up by one; Discord history holds the count. Absent/empty ⇒ cog inert. Channels the bot can no longer read or react in are removed |
 | `counting_nonstrict_channels` | `list[int]` | `counter` cog | Subset of `counting_channels` without Manage Messages: wrong numbers get ❌ instead of being deleted, and chatter is allowed. Set at enable time and on a forbidden delete or a startup permission check (logged); re-enabling with Manage Messages restores strict |
@@ -274,23 +274,16 @@ Check `ctx.guild` if you need to handle DMs differently.
 
 ## Live Reload
 
-The config system watches for external file changes every 2 seconds. If you edit a JSON file directly:
+Each file must contain a UTF-8 JSON object. An invalid document stops startup.
+While running, the bot checks for new or modified files every two seconds.
+A bad reload leaves the current document in memory and reports the error.
+A valid reload replaces the whole scope and clears its pending writes.
 
-1. Bot detects the mtime change
-2. Reloads the file into memory
-3. Replaces that scope's whole in-memory document and clears its pending-write flag
-4. Prints a reload notice (there is no separate conflict warning)
-
-This is polling, not coordination between concurrent writers. If the bot's
-buffered save runs before it notices an external edit, that save can overwrite
-the edit. Prefer the panel for normal configuration. For maintenance edits,
-stop the bot cleanly first, preserve unrelated data, and replace valid JSON
-with the documented owner-only permissions before starting it again. File
-deletion is not a supported live-reset operation; remove keys via the editor.
-
-This enables patterns like:
-- Hot-editing config without restarting the bot
-- External tools writing to config files
+Use a panel for routine changes. An external editor and the bot can overwrite
+each other’s changes between polls. For maintenance, stop the bot cleanly,
+preserve unrelated settings and owner-only permissions, then restart. To
+reset a key, remove it through the editor. Deleting the file leaves the live
+document in memory.
 
 It is NOT a channel for cog-to-cog communication: cogs never consume each
 other, and a config-key mailbox between two cogs is exactly the dependency
@@ -358,10 +351,9 @@ Force immediate write of all pending changes:
 config.flush()
 ```
 
-Use this to finish pending writes before a dependent action. It is not a
-power-loss durability guarantee: the store does not call `fsync`, and Windows
-replacement has a remove/rename gap. A successful flush is also not a lock
-against another process overwriting the file later.
+Use this to finish pending writes before a dependent action. A flush skips
+`fsync`, so power loss can still lose data. Other processes can still overwrite
+the file.
 
 ### Model cache policy
 

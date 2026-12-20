@@ -62,7 +62,7 @@ flowchart TB
 
 ## Who can use an op
 
-An op declares **no permission level**. Access is configuration:
+Two settings control whether a tool is available in server chat.
 
 1. **Whitelist** (`agent_ops_whitelist`, global): the bot's superadmin picks
    which ops the chat agent may ever be given. Everything is off until then.
@@ -87,6 +87,6 @@ it cannot act on channels or private threads the invoking user cannot see, it
 cannot read history the user cannot read, and file paths must be inside the
 server's media library.
 
-The MCP surface is separate: a host-side operator with the bearer token reaches
-every guild the bot is in, filtered only by `mcp_tools_enabled`. See
-[security](security.md).
+MCP uses a separate access model. The bearer token grants operator access
+across servers. `mcp_tools_enabled` filters the tools exposed at startup.
+SELF tools stay out of MCP. See [security](security.md).

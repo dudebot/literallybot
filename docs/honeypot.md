@@ -87,7 +87,7 @@ server resources, and an already-running cleanup alone.
 
 Honeypot registers `honeypot.incident` with the shared
 [event logging service](event-logging.md), independently of the optional
-membership/activity cog. Reports default to #log. `/logsettings` → Activity lets
+membership/activity cog. Reports default to #log. `/logsettings` → Server events lets
 admins change the destination or disable feature/category delivery. Reports also
 use the local bot logger, even when Discord delivery is disabled.
 

@@ -157,3 +157,18 @@ Outcome, by test, is in each reason column ("Codex: ..."). In short:
 
 - `test_owner_recovery` failed when recovery saved the caller instead of the verified owner.
 - `test_claim_audit` failed when the claim stopped reporting the permanent grant to the server log.
+
+### Configuration under continuous writes
+
+- `test_busy_guild_does_not_postpone_other_settings` failed with the global value missing on disk when each edit cancelled the original save timer.
+- `test_live_reload_survives_undecodable_file_and_picks_up_later_edit` also checks valid JSON with the wrong root type. Removing the object check let a list replace working settings and broke the next read.
+
+### Concurrent settings edits
+
+- `test_stale_access_menu_preserves_revocations` failed when an older tool
+  menu submitted every displayed choice. Changing a different option must
+  leave a second administrator's revocation in effect.
+
+### Command help
+
+- `test_group_help` failed when a visible group exposed all children without checking their permissions. It distinguishes server admins from superadmins and verifies that server-only groups stay out of DM help.

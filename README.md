@@ -44,8 +44,9 @@ You need **Python 3.11 or newer**. `ffmpeg` is optional (trimming media clips).
 5. In your server, run `/aisettings` to add an AI provider key (or point it at
    Ollama or OpenRouter's free tier) and choose what the AI may do.
 
-You are already the bot's superadmin: on first run it grants that to the
-application owner.
+First startup grants superadmin to the Discord application owner, or the
+team owner for a team application. If the lookup fails, `!claimsuper` retries
+it while the superadmin list is empty.
 
 ## Hosting it somewhere else
 
@@ -70,19 +71,25 @@ variable wins over it.
 
 ## Who can do what
 
-The bot has its own three access levels. They are the bot's, not Discord's:
+| Access | Who has it |
+|---|---|
+| Everyone | Any member |
+| Bot admin | Server owner, Discord Administrators, members with a saved server grant and all superadmins |
+| Superadmin | Operators in `configs/global.json` → `superadmins` |
 
-| Level | Who | Set by |
-|-------|-----|--------|
-| **Everyone** | Any member | |
-| **Bot admin** | People in the server's `admins` list, plus anyone with Discord's Administrator permission and the server owner | `!claimadmin` (first Discord admin to run it), then `!addadmin @user` / `!removeadmin @user` |
-| **Superadmin** | The bot's operator: the `superadmins` list in `configs/global.json` | Granted to the application owner on first run; `!addsuperadmin @user` / `!removesuperadmin @user` |
-
-`!listadmins` shows both lists. Commands declare the level they need; `/help`
-shows each person only the commands they can run. Admin panels also exist as
-slash commands, hidden from members without Manage Messages.
+`!listadmins` shows where access comes from. Server owners and Discord
+Administrators already have bot admin access. `!claimadmin` saves a grant
+when the server list is empty. Superadmins can also claim on a populated
+list. Bot admins can use `!addadmin @user` and `!removeadmin @user`.
+A saved grant survives role changes. Removing it leaves any role-based access
+in place. Only superadmins can run `!addsuperadmin` or `!removesuperadmin`.
 
 ## Commands
+
+`/help` reflects your access and the features loaded on this deployment.
+Admin panels usually require Manage Messages to appear in the slash picker.
+If a panel is missing, try its `!name` fallback. The bot checks your access
+either way. Some prefix commands post publicly, so prefer slash panels.
 
 **Everyone**
 
@@ -97,7 +104,7 @@ slash commands, hidden from members without Manage Messages.
 - `!ping`, `!info`
 - Reaction roles: react to a configured message to toggle a role
 
-**Bot admins** (each panel is `/name`, or `!name` if you cannot see the slash command)
+**Bot admins**
 
 | Command | What it does |
 |---------|--------------|
@@ -122,6 +129,22 @@ slash commands, hidden from members without Manage Messages.
 | `!sync` | Publish slash commands globally (automatic at startup). Use `!sync clean` once per server to remove old copies. |
 | `!cleanup …` | Bulk-delete messages (below) |
 | `!backupchannel`, `!migratehere`, `!downloadbundleassets` | Export a channel and replay it elsewhere |
+
+### Common setup tasks
+
+- **Mirror messages.** Open `/chatmirror` in the source text channel. Both
+  ends start there. Pick another target, review who can read it and press
+  **Save**. Several sources can share one target. An age mismatch shows a
+  private warning. Only new member posts and attachment links are copied.
+  Choose the saved pair to remove it. If a channel was deleted, use **List
+  mirrors** for the IDs and `!chatmirror remove SOURCE_ID TARGET_ID`.
+- **Track admin changes.** Open `/logsettings` → **Server events** → **Admin
+  access**. Choose a destination or inherit the event channel, which defaults
+  to `#log`. **Server errors** handles failures and denied commands here.
+  **All bot errors** covers every server and DMs for superadmins.
+- **Clear duplicate slash commands.** Run `!sync clean` in each affected
+  server once. Startup publishes the global commands automatically. Use
+  `!sync` to retry publication if it failed.
 
 **Message cleanup** (superadmin, `!cleanup <subcommand>`) — scans text channels
 the bot can read and moderate (threads and forum posts are not scanned):
@@ -184,7 +207,9 @@ your cogs add. Nothing is enabled by default.
 1. The **superadmin** whitelists ops in `/aisettings` → In-chat ops. Each one
    costs prompt tokens on every message, so enable what you will use.
 2. Each **server's bot admins** set every whitelisted op to **Off**, **Admin**
-   or **Everyone** on the Server tab.
+   or **Everyone** under **Server config** → **Tool access**. Changes save
+   immediately. Leaving a tool out of both selectors turns it off,
+   including for superadmins.
 
 The bot acts with its own Discord permissions on behalf of whoever asked, only
 inside the current server, and only on channels that person can see. If you
@@ -204,8 +229,8 @@ For cost on a model the built-in price table does not know, set
 
 ## MCP server
 
-The same ops, served to an external agent over
-[MCP](https://modelcontextprotocol.io/). Off by default. As superadmin, turn it
+The optional [MCP server](https://modelcontextprotocol.io/) offers registered
+tools except SELF tools to an external client. As superadmin, turn it
 on in `/aisettings` → MCP ops and restart. It listens on `127.0.0.1:8765`
 (`mcp_ops_port` / `MCP_OPS_PORT` to change) and requires a bearer token; if
 you did not set `mcp_ops_token` / `MCP_OPS_TOKEN`, one is generated into
@@ -226,10 +251,10 @@ port if you set `mcp_ops_port`):
 }
 ```
 
-The token is full operator access to every server the bot is in. Which ops are
-served is the `mcp_tools_enabled` list (the MCP ops tab); with no list, all of them
-are. The `actor_id` argument is not authentication: it only selects whose
-channel visibility applies. Keep the port on loopback unless you have read
+Treat the token as operator access to every server the bot is in. An absent
+`mcp_tools_enabled` list exposes all eligible tools. An empty list exposes
+none. Change the list in **MCP ops** and restart to apply it. The bearer token
+authenticates the client. Its `actor_id` selects whose channel visibility applies. Keep the port on loopback unless you have read
 [security](docs/security.md).
 
 ## Writing your own cog

@@ -1,8 +1,10 @@
 # Agent notes
 
-Discord bot, Python 3.11+ / discord.py. Meant to stay small and hackable: keep
-changes focused, copy an existing pattern, and read the linked guide before
-changing a subsystem.
+LiterallyBot is a modular Discord bot using Python 3.11+ and discord.py.
+Keep shared features deployment-neutral and one-time server changes out of code.
+
+Read the guide for the subsystem you’re changing. Follow an existing pattern
+and verify the result from the user’s point of view.
 
 ## Where to look
 
@@ -15,7 +17,7 @@ changing a subsystem.
 - **Who may do what, the AI agent path, MCP:** [architecture](docs/architecture.md)
   and [security](docs/security.md).
 - **Logging and tests:** [error handling](docs/error-handling.md) and the
-  [test policy](docs/error-handling.md#test-quality-and-development-checks).
+  [test policy](docs/testing.md#test-quality-and-development-checks).
 - **Why something is the way it is:** [decision records](docs/decision-records.md).
   The newest entry wins; older ones may be marked superseded.
 
@@ -35,16 +37,29 @@ on a slash command (same for `is_superadmin`). An admin panel is a hidden
 `!name` plus a `guild_only` `/name` with `@panel_slash_pin()`, which only hides
 it from members without Manage Messages. Copy [log settings](cogs/error_handler.py).
 
-**Ops** (AI and MCP tools) declare no level. Operators choose Off / Admin /
-Everyone per server in `/aisettings`. So:
+**Tool access** depends on the caller. For server chat, a superadmin selects
+tools under `/aisettings` → **In-chat ops**. Bot admins then choose **Off**,
+**Admin** or **Everyone** under **Server config**. Off includes superadmins.
+MCP uses its own bearer credential and **MCP ops** list. When enabled with no
+list, it exposes all eligible registered tools. Review that exposure when
+adding a tool.
 
 - Never write who may use a tool, or what it will refuse, into an op's
   description or guidance. The model is given only tools the user may call;
   if Discord refuses, it gets Discord's error.
 - Never write `agent_ops_whitelist`, `agent_ops_gate` or `mcp_tools_enabled`
-  from code. Registering an op enables nothing.
+  from code. Registration must leave operator choices intact.
 - `confirm_everyone=True` marks an op that can grant access or do lasting
   damage. It only makes the settings panel ask before opening it to Everyone.
+
+## Panel behavior
+
+- Start with the current server and channel when relevant. Show the selected
+  scope and destination before applying changes. Keep private values out of
+  public replies, including prefix fallbacks.
+- Keep controls invoker-only. Recheck the current permission before applying
+  an edit, including on modal submit. Use [panel conventions](docs/cog-development.md#panel-conventions)
+  and page lists that can exceed Discord’s 25-option limit.
 
 ## Working rules
 
@@ -64,7 +79,12 @@ Everyone per server in `/aisettings`. So:
 - This repo is upstream of other deployments: fix shared code here and keep
   it deployment-neutral.
 
-## Tests
+## Verify changes
+
+Run the [test suite](docs/testing.md) before restarting. Follow the
+[restart guide](docs/cog-development.md#testing--restarting-tips) for code
+changes. Startup publishes global slash commands. `!sync clean` removes old
+guild copies in the current server.
 
 `venv/bin/python -m pytest tests/`. Use real `Config` with temporary storage
 (see `tests/conftest.py`); mock only external I/O. `tests/test_architecture.py`

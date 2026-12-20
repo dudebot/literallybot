@@ -256,7 +256,7 @@ class Honeypot(commands.Cog):
             return "Honeypot disabled. Previously assigned roles are unchanged."
         return (f"Honeypot enabled in <#{result['channel_id']}>. Assigns <@&{result['role_id']}>; "
                 f"cleanup: {result['minutes']} minutes. Strip other roles: "
-                f"{'on' if result['strip_all_other_roles'] else 'off'}. Reports follow /logsettings → Activity.")
+                f"{'on' if result['strip_all_other_roles'] else 'off'}. Reports follow /logsettings → Server events.")
 
     @app_commands.command(name="honeypot", description="Configure a trap that assigns a role and deletes recent messages")
     @app_commands.guild_only()

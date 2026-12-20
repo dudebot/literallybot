@@ -266,3 +266,24 @@ async def test_model_that_never_stops_calling_gets_a_final_answer_and_full_usage
     row = json.loads(next(tool_telemetry_dir.glob('*.jsonl')).read_text())
     assert row['outcome'] == 'hard_cap' and row['requests'] == 7
     assert row['prompt_tokens'] > 0 and row['completion_tokens'] > 0
+
+
+@pytest.mark.asyncio
+async def test_stale_access_menu_preserves_revocations(config):
+    """Catches: changing one tool from an old menu silently restores another tool's revoked access."""
+    config.set(7, 'admins', [1])
+    config.set_global('agent_ops_whitelist', {'add_reaction': True, 'send_message': True})
+    config.set(7, 'agent_ops_gate', {'send_message': 'admin'})
+    view, interaction = panel(config)
+    try:
+        menu = next(item for item in view.walk_children()
+                    if isinstance(item, discord.ui.Select)
+                    and any(o.value == 'send_message' and o.default for o in item.options))
+        config.set(7, 'agent_ops_gate', {'send_message': 'off'})
+        menu._values = ['send_message', 'add_reaction']
+        await menu.callback(interaction)
+        access = config.get(7, 'agent_ops_gate')
+        assert access['add_reaction'] == 'admin'
+        assert access['send_message'] == 'off'
+    finally:
+        view.stop()

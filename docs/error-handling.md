@@ -201,7 +201,7 @@ rechecks current permissions.
   reporting alone. The bot needs View Channel, Send Messages, and Embed Links.
 
 Exceptions and denials have no off toggle. A destination must still be configured
-and reachable. Selecting a channel in Global selects from the server where the
+and reachable. Selecting a channel in **All bot errors** selects from the server where the
 panel was opened; an existing destination in another server is retained until
 explicitly changed. Stored settings are read on each report and take effect
 immediately; new code and cog declarations require a restart.

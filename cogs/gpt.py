@@ -1189,26 +1189,6 @@ def tool_tab_sections(scope=None):
     ]
 
 
-def _tool_selects(universe, current, on_save):
-    """Build one _ToolSelect per 25-op chunk of a FLAT `universe`.
-
-    Chunking (rather than truncating) matters because this is an ALLOWLIST
-    editor: an op that isn't rendered is one nobody can enable, and — worse —
-    a naive save would read only the visible select's values and silently
-    drop the enabled ops living in the other chunks.
-
-    `_grouped_tool_sections` is what the panel actually renders; this stays
-    as the flat-universe primitive it builds on (and the chunking tripwire
-    test's entry point).
-    """
-    universe = list(universe)
-    chunks = [universe[i:i + SELECT_MAX_OPTIONS]
-              for i in range(0, len(universe), SELECT_MAX_OPTIONS)] or [[]]
-    return [_ToolSelect(chunk, current, on_save, universe,
-                        page=i + 1, pages=len(chunks))
-            for i, chunk in enumerate(chunks)]
-
-
 def _grouped_tool_sections(sections, current, on_save):
     """Render tool-tab sections as titled heading + select per bundle.
 
@@ -1218,12 +1198,9 @@ def _grouped_tool_sections(sections, current, on_save):
     section title rides on its first heading, so it costs no extra v2
     child. Yields ("heading", markdown) and ("select", _ToolSelect).
 
-    Every select is handed the full universe so a save carries through
-    names enabled in other selects. Unregistered stored names are
-    preserved by the saver, not here.
+    Each menu reports only changed options. The saver merges them with
+    current settings, including choices for temporarily unloaded cogs.
     """
-    universe = [op.name for _label, groups in sections
-                for _gid, _glabel, ops in groups for op in ops]
     by_gid = {}
     behavioral = []
     for _section_label, groups in sections:
@@ -1255,7 +1232,7 @@ def _grouped_tool_sections(sections, current, on_save):
             section = section_title
             yield "heading", f"{prefix}**{heading}**"
             yield "select", _ToolSelect(
-                names, current, on_save, universe,
+                names, current, on_save,
                 label=heading, descriptions=descs or None)
 
     for title, gids in bundles:
@@ -1274,153 +1251,91 @@ def _grouped_tool_sections(sections, current, on_save):
 
 
 class _ToolSelect(discord.ui.Select):
-    """A multi-select over one chunk of the op universe, wired to save on
-    change. Saves merge across chunks — see `callback`."""
+    """Send only explicit changes, even if another panel saved in between."""
 
-    def __init__(self, chunk, current, on_save, universe=None,
-                 page=1, pages=1, label=None, descriptions=None):
+    def __init__(self, chunk, current, on_save, *, label, descriptions=None):
         self._on_save = on_save
-        # Ops shown in OTHER selects, whose enabled state this select must
-        # carry through untouched rather than clobber.
-        self._chunk = list(chunk)
-        self._elsewhere = [n for n in (universe or chunk)
-                           if n not in set(self._chunk)]
         current_set = set(current)
-        self._current = list(current)
         options = []
-        for name in self._chunk:
+        for name in chunk:
             desc = (descriptions or {}).get(name)
             kwargs = {"label": name, "value": name,
                       "default": name in current_set}
             if desc:
                 kwargs["description"] = desc[:100]
             options.append(discord.SelectOption(**kwargs))
-        if label is not None:
-            placeholder = label
-        elif pages > 1:
-            placeholder = f"Enabled tools ({page}/{pages})"
-        else:
-            placeholder = "Enabled tools"
         super().__init__(
-            placeholder=placeholder[:150],
+            placeholder=label[:150],
             min_values=0,
             max_values=max(1, len(options)),
             options=options,
         )
 
     async def callback(self, interaction: discord.Interaction):
-        # This select only speaks for its own chunk. Anything enabled in
-        # another chunk/group stays enabled. The universe passed to the
-        # saver is the one CAPTURED AT RENDER — merging against the live
-        # universe instead would delete a stored name whose cog loaded
-        # between render and save (live says "selectable", but no select
-        # in this stale panel ever spoke for it).
-        kept = [n for n in self._current if n in self._elsewhere]
-        await self._on_save(interaction, kept + list(self.values),
-                            self._chunk + self._elsewhere)
+        selected = set(self.values)
+        changed = [opt.value for opt in self.options
+                   if opt.default != (opt.value in selected)]
+        await self._on_save(interaction, [n for n in changed if n in selected], changed)
 
 
-class _ProviderSelect(discord.ui.Select):
-    def __init__(self, view: "AiSettingsView"):
-        self._panel = view
+class _CatalogSelect(discord.ui.Select):
+    """Browse the global catalog or switch what this server uses."""
+
+    def __init__(self, view, kind):
+        self.panel = view
+        self.kind = kind
+        self.manage = view.page == "providers"
+        self.key = (view.page, kind)
+        selected = getattr(view, ("mgmt_" if self.manage else "") + kind)
         providers = view.gpt.llm.get_all_providers()
-        current = view.provider
-        options = [
-            discord.SelectOption(
-                label=info.get("name", pid), value=pid, description=pid,
-                default=(pid == current),
-            )
-            for pid, info in list(providers.items())[:25]
-        ]
-        super().__init__(placeholder="AI provider", min_values=1, max_values=1,
-                         options=options)
-
-    async def callback(self, interaction: discord.Interaction):
-        if not is_admin(interaction):
-            await interaction.response.send_message("Requires admin.", ephemeral=True)
-            return
-        # _do_setprovider resets the model to the provider default.
-        self._panel.gpt._do_setprovider(interaction, self.values[0])
-        await self._panel.rerender(interaction)
-
-
-class _ModelSelect(discord.ui.Select):
-    def __init__(self, view: "AiSettingsView"):
-        self._panel = view
-        providers = view.gpt.llm.get_all_providers()
-        info = providers.get(view.provider, {})
-        models = list(info.get("models", {}).keys())
-        current = view.model
-        if models:
-            options = [
-                discord.SelectOption(label=m, value=m, default=(m == current))
-                for m in models[:25]
-            ]
-            disabled = False
+        if kind == "provider":
+            choices = [(pid, info.get("name") or pid) for pid, info in providers.items()]
         else:
-            options = [discord.SelectOption(label="(no models)", value="_none")]
-            disabled = True
-        super().__init__(placeholder="Model", min_values=1, max_values=1,
-                         options=options, disabled=disabled)
-
-    async def callback(self, interaction: discord.Interaction):
-        if not is_admin(interaction):
-            await interaction.response.send_message("Requires admin.", ephemeral=True)
-            return
-        self._panel.gpt._do_setmodel(interaction, self.values[0])
-        await self._panel.rerender(interaction)
-
-
-class _MgmtProviderSelect(discord.ui.Select):
-    """Models & Providers page browse select: which provider is being managed.
-    Distinct from the Server config page's _ProviderSelect, which switches
-    the guild's ACTIVE provider — this one only changes what the CRUD
-    controls point at."""
-
-    def __init__(self, view: "AiSettingsView"):
-        self._panel = view
-        providers = view.gpt.llm.get_all_providers()
+            pid = view.mgmt_provider if self.manage else view.provider
+            choices = [(m, m) for m in providers.get(pid, {}).get("models", {})]
+        self.ids = [item[0] for item in choices]
+        # Reserve a navigation entry only for lists that overflow.
+        size = SELECT_MAX_OPTIONS if len(choices) <= SELECT_MAX_OPTIONS else SELECT_MAX_OPTIONS - 1
+        start = view.catalog_offsets.get(self.key, 0)
+        if start >= len(choices) or len(choices) <= size:
+            start = 0
+        label = kind.title() + (" to manage" if self.manage else " for this server")
         options = [
-            discord.SelectOption(
-                label=info.get("name", pid), value=pid, description=pid,
-                default=(pid == view.mgmt_provider),
-            )
-            for pid, info in list(providers.items())[:25]
+            discord.SelectOption(label=name[:100], value=str(index),
+                                 description=key[:100] if key != name else None,
+                                 default=key == selected)
+            for index, (key, name) in enumerate(choices[start:start + size], start)
         ]
-        super().__init__(placeholder="Provider to manage", min_values=1,
-                         max_values=1, options=options)
+        if len(choices) > size:
+            self.next_offset = start + size if start + size < len(choices) else 0
+            options.append(discord.SelectOption(
+                label=f"More {kind}s…" if self.next_offset else "First page", value="next"))
+        if not options:
+            options.append(discord.SelectOption(label=f"No {kind}s", value="none"))
+        super().__init__(placeholder=label, options=options, disabled=not choices,
+                         min_values=0 if self.manage and kind == "model" else 1)
 
-    async def callback(self, interaction: discord.Interaction):
-        self._panel.mgmt_provider = self.values[0]
-        self._panel.mgmt_model = None
-        await self._panel.rerender(interaction)
-
-
-class _MgmtModelSelect(discord.ui.Select):
-    """Models & Providers page browse select: which model the edit/remove/
-    default buttons target. min_values=0 so it can be deselected."""
-
-    def __init__(self, view: "AiSettingsView"):
-        self._panel = view
-        providers = view.gpt.llm.get_all_providers()
-        models = list(providers.get(view.mgmt_provider, {}).get("models", {}).keys())
-        if models:
-            options = [
-                discord.SelectOption(label=m, value=m,
-                                     default=(m == view.mgmt_model))
-                for m in models[:25]
-            ]
-            disabled = False
+    async def callback(self, interaction):
+        check = is_superadmin if self.manage else is_admin
+        if not check(interaction):
+            await interaction.response.send_message("Access denied.", ephemeral=True)
+            return
+        panel = self.panel
+        if self.values == ["next"]:
+            panel.catalog_offsets[self.key] = self.next_offset
         else:
-            options = [discord.SelectOption(label="(no models)", value="_none")]
-            disabled = True
-        super().__init__(placeholder="Model to edit / remove / make default",
-                         min_values=0, max_values=1, options=options,
-                         disabled=disabled)
-
-    async def callback(self, interaction: discord.Interaction):
-        self._panel.mgmt_model = self.values[0] if self.values else None
-        await self._panel.rerender(interaction)
+            value = self.ids[int(self.values[0])] if self.values else None
+            if self.kind == "provider":
+                panel.catalog_offsets.pop((self.key[0], "model"), None)
+                if self.manage:
+                    panel.mgmt_provider, panel.mgmt_model = value, None
+                elif value != panel.provider:
+                    panel.flash(panel.gpt._do_setprovider(interaction, value))
+            elif self.manage:
+                panel.mgmt_model = value
+            else:
+                panel.flash(panel.gpt._do_setmodel(interaction, value))
+        await panel.rerender(interaction)
 
 
 class _AddProviderModal(discord.ui.Modal, title="Add OpenAI-compatible provider"):
@@ -1770,6 +1685,8 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
         self.author = user
         self.guild = guild
         self.page = "server"
+        self.access_page = 0
+        self.catalog_offsets = {}
         self.message = None
         self.mgmt_provider = None   # Models & Providers page browse state
         self.mgmt_model = None
@@ -1859,80 +1776,48 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
             else:
                 self.add_item(self._row(payload))
 
-    # Components V2 caps a message at 40 total children. An ActionRow
-    # costs 1 + len(children), so a select is 2 and the trailing 3-button
-    # row is 4. One select PER op blew this with ~16 tools. The Server tab
-    # is two membership selects instead (Admin only / Everyone; Off =
-    # unselected). discord.py raises ValueError at 40 — never add past it.
-    _V2_CHILD_CAP = 40
-    _SERVER_TRAILING_COST = 4  # ActionRow + AI / Personality / Nickname
-
-    def _try_add(self, item, *, reserve=0) -> bool:
-        """Add `item` if it and `reserve` still fit under the v2 cap.
-
-        Returns False instead of letting discord.py raise 'maximum number
-        of children exceeded (40)' — that exception is an un-acked panel
-        timeout from the user's side.
-        """
-        cost = getattr(item, "_total_count", 1)
-        if self.total_children_count + cost + reserve > self._V2_CHILD_CAP:
-            return False
-        self.add_item(item)
-        return True
-
     def _add_gate_sections(self):
-        """Render the Server tab's agent-access controls.
-
-        Two multi-selects over the whitelisted guild-scoped ops: **Admin
-        only** and **Everyone**. An op in neither is Off. Group name rides
-        on the option description. Chunked at 25 like the other tool tabs.
-        """
-        gate_cfg = self._gate_cfg()
-        sections = self._server_gate_ops()
-        if not sections:
+        """Keep both access menus on the same page of tools."""
+        gates = self._gate_cfg()
+        tools = [(op, label) for label, ops in self._server_gate_ops() for op in ops]
+        if not tools:
             self.add_item(discord.ui.TextDisplay(
-                "*No agent ops are enabled for this bot. A bot super-admin "
-                f"must whitelist ops on the {TAB_AGENTOPS} tab before this "
-                "server can grant agent access.*"))
+                f"No tools available. A superadmin can enable them under **{TAB_AGENTOPS}**."))
             return
-        names = []
-        descs = {}
-        for label, ops in sections:
-            for op in ops:
-                names.append(op.name)
-                descs[op.name] = f"User · {label}" if op.user_tool else label
-        reserve = self._SERVER_TRAILING_COST
+        last = (len(tools) - 1) // SELECT_MAX_OPTIONS
+        self.access_page = min(self.access_page, last)
+        start = self.access_page * SELECT_MAX_OPTIONS
+        visible = tools[start:start + SELECT_MAX_OPTIONS]
+        names = [op.name for op, _ in visible]
+        descriptions = {op.name: f"{label} · {op.description}" for op, label in visible}
+        heading = "### Tool access"
+        if last:
+            heading += f" · Page {self.access_page + 1} of {last + 1}"
+        self.add_item(discord.ui.TextDisplay(
+            heading + "\nChanges save immediately for this server. "
+            "Leave a tool unchecked in both menus to turn it off."))
+        for title, bucket in (("Admin only", GATE_ADMIN), ("Everyone", GATE_EVERYONE)):
+            current = [op.name for op, _ in visible if guild_gate(op, gates) == bucket]
+            self.add_item(discord.ui.TextDisplay(f"**{title}** · {len(current)} on this page"))
+            menu = _ToolSelect(
+                names, current,
+                lambda ix, selected, changed, b=bucket: (
+                    self._save_gate_bucket(ix, b, selected, changed)),
+                label=title, descriptions=descriptions)
+            self.add_item(self._row(menu))
+        if last:
+            buttons = []
+            for label, step in (("Previous tools", -1), ("Next tools", 1)):
+                page = self.access_page + step
+                button = discord.ui.Button(label=label, disabled=not 0 <= page <= last)
 
-        def add_bucket(title, bucket):
-            if not self._try_add(discord.ui.TextDisplay(f"**{title}**"),
-                                 reserve=reserve):
-                return False
-            current = [n for n in names
-                       if guild_gate(registry.get(n), gate_cfg) == bucket]
-            chunks = [names[i:i + SELECT_MAX_OPTIONS]
-                      for i in range(0, len(names), SELECT_MAX_OPTIONS)] or [[]]
-            for i, chunk in enumerate(chunks):
-                label = (title if len(chunks) == 1
-                         else f"{title} ({i + 1}/{len(chunks)})")
-                sel = _ToolSelect(
-                    chunk, current,
-                    lambda ix, selected, universe, b=bucket: (
-                        self._save_gate_bucket(ix, b, selected, universe)),
-                    names, label=label, descriptions=descs)
-                if not self._try_add(self._row(sel), reserve=reserve):
-                    return False
-            return True
+                async def turn(interaction, page=page):
+                    self.access_page = page
+                    await self.rerender(interaction)
 
-        overflow = False
-        if not add_bucket("Admin only", GATE_ADMIN):
-            overflow = True
-        elif not add_bucket("Everyone", GATE_EVERYONE):
-            overflow = True
-        if overflow:
-            self._try_add(discord.ui.TextDisplay(
-                "*More whitelisted ops exist than fit on one panel. Ask a bot "
-                f"super-admin to trim the {TAB_AGENTOPS} whitelist so every op "
-                "you want to configure fits here.*"), reserve=reserve)
+                button.callback = turn
+                buttons.append(button)
+            self.add_item(self._row(*buttons))
 
     def _whitelist_names(self):
         """GUILD/SELF (plus unregistered) names the whitelist has set true.
@@ -1986,8 +1871,8 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
         self.add_item(discord.ui.TextDisplay(self._text()))
 
         if self.page == "server":
-            self.add_item(self._row(_ProviderSelect(self)))
-            self.add_item(self._row(_ModelSelect(self)))
+            self.add_item(self._row(_CatalogSelect(self, "provider")))
+            self.add_item(self._row(_CatalogSelect(self, "model")))
             self.add_item(self._row(self._history_select("min")))
             self.add_item(self._row(self._history_select("max")))
             self.add_item(self._row(self._tool_budget_select()))
@@ -2011,8 +1896,8 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
                 self._preset_button("Clear all", self._clear_whitelist, []),
             ))
         elif self.page == "providers":
-            self.add_item(self._row(_MgmtProviderSelect(self)))
-            self.add_item(self._row(_MgmtModelSelect(self)))
+            self.add_item(self._row(_CatalogSelect(self, "provider")))
+            self.add_item(self._row(_CatalogSelect(self, "model")))
             has_model = self.mgmt_model is not None
             providers = self.gpt.llm.get_all_providers()
             is_default = has_model and providers.get(self.mgmt_provider, {}) \
@@ -2339,57 +2224,10 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
     # --- saves ------------------------------------------------------------
     @staticmethod
     def _merge_stored(stored, selected, universe):
-        """What to write back for an allowlist edit.
-
-        `selected` speaks only for ops the panel could render — the live
-        universe. Names in STORED config whose op is currently unregistered
-        (a cog is unloaded) are invisible to every select, so they are
-        carried through verbatim: dropping them would silently destroy a
-        guild's choice on the next panel save and never restore it when the
-        cog comes back. The effective set is separately narrowed at read
-        time by agent_universe / resolve_mcp_tools."""
-        live = set(universe)
-        merged, seen = [], set()
-        # Offline names first so their relative order is stable, then the
-        # live selection. Deduped: a name can reach `selected` twice when a
-        # select's carried-through set overlaps its own values.
-        for name in [n for n in (stored or []) if n not in live] + \
-                    [n for n in selected if n in live]:
-            if name not in seen:
-                seen.add(name)
-                merged.append(name)
-        return merged
-
-    async def _save_op_gate(self, interaction: discord.Interaction,
-                            op_name: str, state: str):
-        """Server tab: set one whitelisted op's per-guild agent gate to
-        off/admin/everyone. Guild admins configure their OWN guild's agent
-        surface. These settings authorize agent calls; the super-admin whitelist
-        is the ceiling this cannot exceed.
-
-        Storage is sparse: a choice EQUAL to the op's default is stored as an
-        explicit override anyway (so the admin's intent survives a later
-        default change), while an unknown op_name is refused rather than
-        written."""
-        if not is_admin(interaction):
-            await interaction.response.send_message(
-                "Requires admin.", ephemeral=True)
-            return
-        op = registry.get(op_name)
-        if op is None or op.scope not in {OpScope.GUILD, OpScope.SELF} or not is_whitelisted(op_name, self._whitelist()):
-            # Whitelist changed out from under this stale panel, or a bogus
-            # value — never write a gate for an op the guild can't see.
-            self.flash(f"'{op_name}' is not an enabled agent op here.")
-            await self.rerender(interaction)
-            return
-        if state not in (GATE_OFF, GATE_ADMIN, GATE_EVERYONE):
-            self.flash(f"Unknown gate state '{state}'.")
-            await self.rerender(interaction)
-            return
-        gate_cfg = dict(self._gate_cfg())
-        gate_cfg[op_name] = state
-        self.bot.config.set(self._cfg_ctx(), GATE_KEY, gate_cfg)
-        await self.rerender(interaction)
+        """Keep live choices outside the edit, including any unloaded tools."""
+        edited = set(universe)
+        kept = [name for name in (stored or []) if name not in edited]
+        return list(dict.fromkeys(kept + [n for n in selected if n in edited]))
 
     async def _save_gate_bucket(self, interaction: discord.Interaction,
                                 bucket: str, selected, universe=None,
@@ -2484,6 +2322,9 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
                 "Requires superadmin.", ephemeral=True)
             return
         stored = self.bot.config.get_global("mcp_tools_enabled")
+        if stored is None:
+            # With no explicit list, every exposed tool starts enabled.
+            stored = self._mcp_tools()
         merged = self._merge_stored(stored, selected,
                                     exposed_ops() if universe is None else universe)
         self.bot.config.set_global("mcp_tools_enabled", merged)

@@ -68,7 +68,7 @@ def test_secret_modes_are_tightened_before_writing_even_a_stale_temp_file(
 
 
 def test_live_reload_survives_undecodable_file_and_picks_up_later_edit(config):
-    """Catches: a non-UTF-8 config file raising out of live reload, or edits to a loaded file not being reloaded."""
+    """Catches: invalid UTF-8 or non-object JSON breaking live settings or blocking later edits."""
     # A UnicodeDecodeError used to escape the reload callback and stop the timer for good.
     path = Path(config.config_dir) / '7.json'
 
@@ -82,8 +82,22 @@ def test_live_reload_survives_undecodable_file_and_picks_up_later_edit(config):
 
     edit(json.dumps({'admins': [1]}).encode())
     assert config.get(7, 'admins') == [1]
+    edit(b'[]')
+    assert config.get(7, 'admins') == [1]
     timer = config._reload_timer
     edit(b'\xff\xfe not utf-8')
     assert config._reload_timer is not timer
     edit(json.dumps({'admins': [2]}).encode())
     assert config.get(7, 'admins') == [2]
+
+
+def test_busy_guild_does_not_postpone_other_settings(config):
+    """Catches: unrelated edits continually resetting the save deadline and losing settings on a crash."""
+    config.set_global('value', 'saved')
+    deadline = config._save_timer
+    config.set(7, 'count', 1)
+    config.set(7, 'count', 2)
+    if not deadline.cancelled:
+        deadline.function()
+    assert disk(config)['value'] == 'saved'
+    assert disk(config, '7')['count'] == 2
