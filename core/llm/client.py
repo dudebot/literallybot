@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import asyncio
 import json
+import traceback
 from urllib.parse import urlparse
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
@@ -206,6 +207,15 @@ class LLMClient:
         api_key_name = f"{provider.upper()}_API_KEY"
         return self.config.get(None, api_key_name, scope="global") or os.environ.get(api_key_name)
 
+    def error_details(self, error: BaseException) -> str:
+        text = "".join(traceback.format_exception(error)).strip()
+        for provider in {DEFAULT_PROVIDER, *self.get_all_providers()}:
+            key = (self._get_api_key(provider) or "").strip()
+            if key:
+                for written in (key, repr(key)[1:-1]):
+                    text = text.replace(written, "[API key]")
+        return text
+
     def _resolve_api_key(self, provider: str, provider_info: Dict[str, Any]) -> str:
         api_key = self._get_api_key(provider)
         if not api_key:
@@ -397,52 +407,47 @@ class LLMClient:
     async def discover_models(self, provider: str, api_key: str, provider_info: Dict) -> List[str]:
         discovered = []
 
-        try:
-            if provider == "anthropic":
-                pc = ProviderConfig(
-                    provider="anthropic",
-                    model=provider_info.get("default_model") or "claude-haiku-4-5",
-                    provider_info=provider_info,
-                    all_providers={},
-                )
-                await self.chat(pc, [{"role": "user", "content": "Hi"}],
-                                metadata={"service": "literallybot",
-                                          "purpose": "key-validation"})
-                self.logger.info("Anthropic API key validated successfully")
-            else:
-                client = openai.OpenAI(api_key=api_key,
-                                       base_url=provider_info.get("base_url"))
-                models = await asyncio.to_thread(client.models.list)
+        if provider == "anthropic":
+            pc = ProviderConfig(
+                provider="anthropic",
+                model=provider_info.get("default_model") or "claude-haiku-4-5",
+                provider_info=provider_info,
+                all_providers={},
+            )
+            await self.chat(pc, [{"role": "user", "content": "Hi"}],
+                            metadata={"service": "literallybot",
+                                      "purpose": "key-validation"})
+            self.logger.info("Anthropic API key validated successfully")
+        else:
+            client = openai.OpenAI(api_key=api_key,
+                                   base_url=provider_info.get("base_url"))
+            models = await asyncio.to_thread(client.models.list)
 
-                for model in models.data:
-                    model_id = model.id
-                    if provider == "openai" and not (
-                        model_id.startswith("gpt-") or model_id.startswith("o")
-                        or model_id.startswith("chatgpt")
-                    ):
-                        continue
-                    if provider == "openrouter" and not model_id.endswith(":free"):
-                        continue
+            for model in models.data:
+                model_id = model.id
+                if provider == "openai" and not (
+                    model_id.startswith("gpt-") or model_id.startswith("o")
+                    or model_id.startswith("chatgpt")
+                ):
+                    continue
+                if provider == "openrouter" and not model_id.endswith(":free"):
+                    continue
 
-                    discovered.append(model_id)
-                    models_dict = provider_info.setdefault("models", {})
-                    if provider == "openrouter":
-                        entry = models_dict.setdefault(model_id, {})
-                        if isinstance(entry, dict):
-                            entry.setdefault("cost_per_mtok_output", 0.0)
-                    elif model_id not in models_dict:
-                        models_dict[model_id] = {}
+                discovered.append(model_id)
+                models_dict = provider_info.setdefault("models", {})
+                if provider == "openrouter":
+                    entry = models_dict.setdefault(model_id, {})
+                    if isinstance(entry, dict):
+                        entry.setdefault("cost_per_mtok_output", 0.0)
+                elif model_id not in models_dict:
+                    models_dict[model_id] = {}
 
-            if discovered:
-                all_providers = self.get_all_providers()
-                all_providers[provider] = provider_info
-                self.set_all_providers(all_providers)
+        if discovered:
+            all_providers = self.get_all_providers()
+            all_providers[provider] = provider_info
+            self.set_all_providers(all_providers)
 
-            return discovered
-
-        except Exception as e:
-            self.logger.error(f"Failed to discover models for {provider}: {e}", exc_info=True)
-            raise
+        return discovered
 
 
 class _NullLogger:

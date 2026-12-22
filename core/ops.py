@@ -567,6 +567,10 @@ class Op:
                 value = raw.pop(p.name)
                 if value is None:
                     continue
+                if p.kind == ParamKind.BOOLEAN and not isinstance(value, bool):
+                    value = {"true": True, "false": False}.get(str(value).strip().lower())
+                    if value is None:
+                        raise ResolutionError(f"Parameter '{p.name}' must be true or false.")
                 if p.kind in (ParamKind.INTEGER, ParamKind.SNOWFLAKE):
                     value = _as_int(value, p.name)
                     if p.kind == ParamKind.INTEGER:
@@ -2956,6 +2960,8 @@ async def list_channel_overwrites(ctx: OpContext, guild, channel=None, role=None
     channels = [channel] if channel is not None else guild.channels
     out = []
     for ch in channels:
+        if not _actor_can_see_channel(ctx, ch):
+            continue
         for target, overwrite in ch.overwrites.items():
             if role is not None and target.id != role.id:
                 continue
@@ -4036,6 +4042,8 @@ async def list_webhooks(ctx: OpContext, guild, channel=None):
         hooks = await guild.webhooks()
     rows = []
     for w in hooks:
+        if not _actor_can_see_webhook(ctx, guild, w):
+            continue
         creator = getattr(w, "user", None)
         wtype = getattr(w, "type", None)
         rows.append({
@@ -4060,6 +4068,13 @@ def _actor_can_see_channel(ctx: OpContext, channel: Any) -> bool:
         return bool(channel.permissions_for(actor).read_messages)
     except Exception:
         return False
+
+
+def _actor_can_see_webhook(ctx: OpContext, guild, webhook: Any) -> bool:
+    if not hasattr(getattr(ctx, "author", None), "guild_permissions"):
+        return True
+    channel = guild.get_channel(getattr(webhook, "channel_id", None))
+    return channel is not None and _actor_can_see_channel(ctx, channel)
 
 
 def _voice_flags(vs: Any) -> Dict[str, Any]:
@@ -5072,7 +5087,8 @@ async def list_private_archived_threads(ctx: OpContext, channel,
             f"({type(channel).__name__}) cannot parent threads.")
     rows = []
     async for t in channel.archived_threads(private=True, limit=limit):
-        rows.append(serialize_thread(t))
+        if await _actor_can_access_private_thread(ctx, t):
+            rows.append(serialize_thread(t))
     return {"threads": rows, "count": len(rows)}
 
 
@@ -5526,9 +5542,9 @@ async def clear_reactions(ctx: OpContext, message, emoji: Optional[str] = None):
     return {"message_id": message.id, "cleared_all": True}
 
 
-async def _resolve_guild_webhook(guild, webhook_id: int):
+async def _resolve_guild_webhook(ctx: OpContext, guild, webhook_id: int):
     for w in await guild.webhooks():
-        if w.id == webhook_id:
+        if w.id == webhook_id and _actor_can_see_webhook(ctx, guild, w):
             return w
     raise ValueError(
         f"No webhook with id {webhook_id} in guild {guild.id} — see "
@@ -5593,7 +5609,7 @@ async def create_webhook(ctx: OpContext, channel, name: str):
 async def edit_webhook(ctx: OpContext, guild, webhook_id: int,
                        name: Optional[str] = None, channel=None):
     webhook = await _resolve_guild_webhook(
-        guild, _as_int(webhook_id, "webhook_id"))
+        ctx, guild, _as_int(webhook_id, "webhook_id"))
     kwargs: Dict[str, Any] = {
         "reason": _op_audit_reason(ctx, "edit_webhook", None)}
     if name is not None:
@@ -5630,7 +5646,7 @@ async def edit_webhook(ctx: OpContext, guild, webhook_id: int,
 )
 async def delete_webhook(ctx: OpContext, guild, webhook_id: int):
     webhook = await _resolve_guild_webhook(
-        guild, _as_int(webhook_id, "webhook_id"))
+        ctx, guild, _as_int(webhook_id, "webhook_id"))
     info = {"deleted_webhook_id": webhook.id, "name": webhook.name}
     await webhook.delete(reason=_op_audit_reason(ctx, "delete_webhook", None))
     return info
@@ -5668,7 +5684,7 @@ async def execute_webhook(ctx: OpContext, guild, webhook_id: int,
     if not str(content).strip():
         raise ValueError("execute_webhook requires non-empty content.")
     webhook = await _resolve_guild_webhook(
-        guild, _as_int(webhook_id, "webhook_id"))
+        ctx, guild, _as_int(webhook_id, "webhook_id"))
     kwargs: Dict[str, Any] = {
         "wait": True,
         "allowed_mentions": discord.AllowedMentions.none(),

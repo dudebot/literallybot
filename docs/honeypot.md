@@ -7,8 +7,10 @@ Configure one trap per guild with an existing role and text channel:
 /honeypot action:disable
 ```
 
-The action defaults to enable, the channel to the current text channel, minutes
-to 10, and stripping to false. The role is required on first enable; subsequent
+Without an action, the command shows the current trap and changes nothing.
+Enabling shows what the trap will do and arms it only after a button press. The
+channel defaults to the current text channel, minutes to 10, and stripping to
+false. The role is required on first enable; subsequent
 enables can reuse the saved role. Selecting a different channel replaces the
 trap. Minutes is a message cleanup lookback (0–10080), not a role timeout. Zero
 means delete only the triggering message. Omitted minutes and stripping reset to
@@ -19,14 +21,15 @@ and uses the usual Manage Messages picker pin. A configured bot admin without
 that Discord permission can use the hidden, guild-only prefix fallback:
 
 ```text
-!honeypot [enable|disable] [@role] [#channel] [minutes] [true|false]
+!honeypot
 !honeypot enable @Restricted #trap 60 true
 !honeypot disable
 ```
 
 The GUILD-scoped `configure_honeypot` op calls the same configuration
-service. It requires an explicit `channel_id`, even when disabling, and accepts
-optional `role_id`, `enabled`, `minutes`, and `strip_all_other_roles`. Its IDs are
+service. It requires an explicit `channel_id`, even when disabling, and an
+explicit `enabled`; there is no confirmation step. It accepts optional
+`role_id`, `minutes`, and `strip_all_other_roles`. Its IDs are
 returned as decimal strings. Registration does not enable the op for agents;
 normal [tool exposure settings](config-system.md#enabling-cog-tools) apply. It
 is marked `confirm_everyone`, so `/aisettings` asks for a typed YES before it is
@@ -54,7 +57,8 @@ isolation. Write a clear warning stating the consequences of posting.
 
 ## Trigger and cleanup behavior
 
-A human message in the trap or one of its threads triggers moderation. Bots and
+A human message in the trap or one of its threads triggers moderation. Join,
+boost, pin and other notices Discord posts in someone's name do not. Bots and
 everyone passing `is_admin` (including the owner, Discord administrators,
 configured bot admins and superadmins) are exempt from role changes and deletion.
 Already holding the selected role does not exempt a member.

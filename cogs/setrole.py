@@ -12,6 +12,19 @@ from core.permissions import is_admin
 TOGGLES_KEY = "emoji_role_toggles"
 _PREVIEW_TTL = 300
 _AUTOCOMPLETE_BUDGET = 2.0
+_POWERFUL = discord.Permissions.elevated() | discord.Permissions(
+    mention_everyone=True, manage_nicknames=True, mute_members=True,
+    deafen_members=True, move_members=True, manage_events=True,
+    view_audit_log=True, pin_messages=True)
+
+
+def _powerful_permissions(role: discord.Role) -> list:
+    everyone = role.guild.default_role
+    extra = role.permissions.value & ~everyone.permissions.value
+    for channel in role.guild.channels:
+        extra |= (channel.overwrites_for(role).pair()[0].value
+                  & ~channel.permissions_for(everyone).value)
+    return [name for name, on in discord.Permissions(extra & _POWERFUL.value) if on]
 
 
 def _parse_emoji(raw: str) -> discord.PartialEmoji:
@@ -111,6 +124,14 @@ class SetRole(commands.Cog):
     async def _add_toggle(self, guild: discord.Guild, channel, message_id: int,
                           emoji: str, role: discord.Role,
                           replace_existing: bool = False) -> dict:
+        role = guild.get_role(role.id)
+        if role is None:
+            raise RuntimeError("That role no longer exists.")
+        powerful = _powerful_permissions(role)
+        if powerful:
+            raise RuntimeError(
+                f"@{role.name} can't be a reaction role: anyone who reacts would get "
+                f"{', '.join(powerful)}. Choose a role without moderation permissions.")
         partial_emoji = await self._ensure_guild_emoji(guild, _parse_emoji(emoji))
         emoji_str = str(partial_emoji)
         entries = self._entries(guild.id)
@@ -401,8 +422,11 @@ class SetRole(commands.Cog):
                     continue
 
             status = []
-            if not guild.get_role(entry["role_id"]):
+            role = guild.get_role(entry["role_id"])
+            if role is None:
                 status.append("role missing")
+            elif _powerful_permissions(role):
+                status.append("not handed out: role has moderation permissions")
             has_reaction = any(
                 getattr(r, "me", False) and _emoji_matches(entry["emoji"], discord.PartialEmoji.from_str(str(r.emoji)))
                 for r in message.reactions)
@@ -498,8 +522,10 @@ class SetRole(commands.Cog):
             status = "unchecked"
             if channel is None:
                 status = "channel missing or legacy entry"
-            elif ctx.guild.get_role(entry["role_id"]) is None:
+            elif (role := ctx.guild.get_role(entry["role_id"])) is None:
                 status = "role missing"
+            elif _powerful_permissions(role):
+                status = "not handed out: role has moderation permissions"
             else:
                 try:
                     message = await channel.fetch_message(entry["message_id"])
@@ -559,6 +585,11 @@ class SetRole(commands.Cog):
             return
         target_role = guild.get_role(entry["role_id"])
         if not target_role:
+            return
+        if add and (powerful := _powerful_permissions(target_role)):
+            self.logger.warning(
+                "Reaction role %s in guild %s not given to %s: it grants %s",
+                target_role.id, guild.id, member.id, ", ".join(powerful))
             return
         try:
             if add:

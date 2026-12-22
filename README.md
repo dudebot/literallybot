@@ -102,7 +102,8 @@ either way. Some prefix commands post publicly, so prefer slash panels.
 - `!<name>`: post a clip from this server's media library
 - `!danbooru <tags>` (`!db`): image search, forced to safe results outside NSFW channels
 - `!ping`, `!info`
-- Reaction roles: react to a configured message to toggle a role
+- Reaction roles: react to a configured message to toggle a role. Roles with
+  moderation permissions are refused
 
 **Bot admins**
 
@@ -147,11 +148,13 @@ either way. Some prefix commands post publicly, so prefer slash panels.
   `!sync` to retry publication if it failed.
 
 **Message cleanup** (superadmin, `!cleanup <subcommand>`) — scans text channels
-the bot can read and moderate (threads and forum posts are not scanned):
-- `!cleanup user <user_id>` — delete a user's messages
-- `!cleanup gone` — delete messages by non-bot users who have left the server
-- `!cleanup replies <user_id>` — delete replies to a user
-- `!cleanup stale-replies` — delete replies to non-bot users who have left, plus replies whose referenced message Discord didn't resolve (already-deleted originals are skipped)
+the bot can read and moderate (threads and forum posts are not scanned). Each
+command attaches a list of what it found, up to 5,000 messages, and deletes only
+that list after you press the button. `--dry` gives the list without a button:
+- `!cleanup user <user_id>` — a user's messages
+- `!cleanup gone` — messages by non-bot users Discord confirms have left the server
+- `!cleanup replies <user_id>` — replies to a user
+- `!cleanup stale-replies` — replies to non-bot users who have left (replies to deleted messages are skipped)
 - `!cleanup full <user_id>` — `user` + `replies` for that user, plus `stale-replies`
 
 ## AI chat

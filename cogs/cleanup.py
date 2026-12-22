@@ -1,8 +1,54 @@
-from discord.ext import commands
-import discord
+import asyncio
+import io
 import time
-from core.permissions import is_superadmin
+
+import aiohttp
+import discord
+from discord.ext import commands
+
 from core.messages import safe_delete
+from core.panels import InvokerOnlyView
+from core.permissions import is_superadmin
+
+MAX_LISTED = 5000
+_REQUEST_ERRORS = (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError)
+
+
+class _DeleteListedView(InvokerOnlyView, discord.ui.View):
+    expiry_text = "Nothing was deleted: the confirmation expired. Run the command again."
+
+    def __init__(self, cog, ctx, listed):
+        super().__init__(timeout=600)
+        self.cog = cog
+        self.ctx = ctx
+        self.invoker_id = ctx.author.id
+        self.listed = listed
+        delete = discord.ui.Button(label=f"Delete these {len(listed)} messages",
+                                   style=discord.ButtonStyle.danger)
+        delete.callback = self.delete
+        self.add_item(delete)
+        cancel = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary)
+        cancel.callback = self.cancel
+        self.add_item(cancel)
+
+    async def delete(self, interaction: discord.Interaction):
+        listed, self.listed = self.listed, []
+        self.stop()
+        if not listed:
+            await interaction.response.defer()
+            return
+        if not is_superadmin(interaction):
+            await interaction.response.edit_message(
+                content="Nothing was deleted: you are no longer a superadmin.", view=None)
+            return
+        await interaction.response.edit_message(
+            content=f"Deleting {len(listed)} listed messages...", view=None)
+        await self.cog._delete_listed(self.ctx, listed)
+
+    async def cancel(self, interaction: discord.Interaction):
+        self.listed = []
+        self.stop()
+        await interaction.response.edit_message(content="Cancelled. Nothing was deleted.", view=None)
 
 
 class Cleanup(commands.Cog):
@@ -16,215 +62,162 @@ class Cleanup(commands.Cog):
         """Bulk message cleanup utilities."""
         await ctx.send(
             "**Cleanup commands:**\n"
-            "`!cleanup user <user_id> [--dry]` - Delete all messages by a user\n"
-            "`!cleanup gone [--dry]` - Delete all messages by users who left the server\n"
-            "`!cleanup replies <user_id> [--dry]` - Delete replies to a user\n"
-            "`!cleanup stale-replies [--dry]` - Delete replies to any user who left the server\n"
-            "`!cleanup full <user_id> [--dry]` - All of the above for a specific user + stale replies\n"
-            "\nAdd `--dry` to preview without deleting.",
+            "`!cleanup user <user_id>` - Messages by a user\n"
+            "`!cleanup gone` - Messages by users who left the server\n"
+            "`!cleanup replies <user_id>` - Replies to a user\n"
+            "`!cleanup stale-replies` - Replies to any user who left the server\n"
+            "`!cleanup full <user_id>` - Messages by and replies to a user, and stale replies\n"
+            "\nEach one lists what it found and deletes only after you press the button. "
+            "Add `--dry` for the list without a button.",
             delete_after=30
         )
 
     @cleanup.command(name='user')
     @commands.check(is_superadmin)
-    async def cleanup_user(self, ctx, user_id: int, *, flags: str = ""):
-        """Delete all messages by a specific user ID."""
-        dry = "--dry" in flags
-        await self._run_cleanup(ctx, dry=dry, target_author_ids={user_id})
+    async def cleanup_user(self, ctx, user_id: int, *, options: str = ""):
+        """List messages by a specific user ID, then offer to delete them."""
+        await self._run_cleanup(ctx, options, author_id=user_id)
 
     @cleanup.command(name='gone')
     @commands.check(is_superadmin)
-    async def cleanup_gone(self, ctx, *, flags: str = ""):
-        """Delete all messages by users who have left the server."""
-        dry = "--dry" in flags
-        await self._run_cleanup(ctx, dry=dry, gone_authors=True)
+    async def cleanup_gone(self, ctx, *, options: str = ""):
+        """List messages by users who have left the server, then offer to delete them."""
+        await self._run_cleanup(ctx, options, gone_authors=True)
 
     @cleanup.command(name='replies')
     @commands.check(is_superadmin)
-    async def cleanup_replies(self, ctx, user_id: int, *, flags: str = ""):
-        """Delete all replies to a specific user ID."""
-        dry = "--dry" in flags
-        await self._run_cleanup(ctx, dry=dry, reply_to_ids={user_id})
+    async def cleanup_replies(self, ctx, user_id: int, *, options: str = ""):
+        """List replies to a specific user ID, then offer to delete them."""
+        await self._run_cleanup(ctx, options, reply_to_id=user_id)
 
     @cleanup.command(name='stale-replies')
     @commands.check(is_superadmin)
-    async def cleanup_stale_replies(self, ctx, *, flags: str = ""):
-        """Delete replies to any user who has left the server."""
-        dry = "--dry" in flags
-        await self._run_cleanup(ctx, dry=dry, reply_to_gone=True)
+    async def cleanup_stale_replies(self, ctx, *, options: str = ""):
+        """List replies to any user who has left the server, then offer to delete them."""
+        await self._run_cleanup(ctx, options, reply_to_gone=True)
 
     @cleanup.command(name='full')
     @commands.check(is_superadmin)
-    async def cleanup_full(self, ctx, user_id: int, *, flags: str = ""):
-        """Full cleanup: messages by user, replies to user, and replies to all gone users."""
-        dry = "--dry" in flags
-        await self._run_cleanup(
-            ctx, dry=dry,
-            target_author_ids={user_id},
-            reply_to_ids={user_id},
-            reply_to_gone=True
-        )
+    async def cleanup_full(self, ctx, user_id: int, *, options: str = ""):
+        """List messages by a user, replies to them and replies to departed users, then offer to delete them."""
+        await self._run_cleanup(ctx, options, author_id=user_id, reply_to_id=user_id, reply_to_gone=True)
 
-    async def _run_cleanup(self, ctx, *, dry=False, target_author_ids=None,
-                           gone_authors=False, reply_to_ids=None, reply_to_gone=False):
+    async def _has_left(self, message, known):
+        author = message.author
+        if author.bot or message.webhook_id or message.guild.get_member(author.id):
+            return False
+        if author.id not in known:
+            try:
+                await message.guild.fetch_member(author.id)
+                known[author.id] = False
+            except discord.NotFound:
+                known[author.id] = True
+        return known[author.id]
+
+    async def _match(self, message, known, author_id, gone_authors, reply_to_id, reply_to_gone):
+        if message.author.id == author_id:
+            return "by the user", None
+        if gone_authors and await self._has_left(message, known):
+            return "by a departed user", message.author.id
+        original = message.reference and message.reference.resolved
+        if isinstance(original, discord.Message):
+            if original.author.id == reply_to_id:
+                return "reply to the user", None
+            if reply_to_gone and await self._has_left(original, known):
+                return "reply to a departed user", original.author.id
+        return None
+
+    async def _run_cleanup(self, ctx, options, *, author_id=None, gone_authors=False,
+                           reply_to_id=None, reply_to_gone=False):
         if ctx.guild is None:
             await ctx.send("This command must be used in a server.")
             return
+        if options.split() not in ([], ["--dry"]):
+            await ctx.send("Nothing was scanned: the only option is `--dry`.")
+            return
+
+        if not ctx.channel.permissions_for(ctx.guild.me).attach_files:
+            await ctx.send("Nothing was scanned: I need Attach Files here to show you the list.")
+            return
 
         await safe_delete(ctx, self.logger)
-        mode = "DRY RUN" if dry else "LIVE"
-        status = await ctx.send(f"**[{mode}]** Starting cleanup scan across all channels...")
-
-        guild = ctx.guild
-        member_ids = {m.id for m in guild.members}
-        target_author_ids = target_author_ids or set()
-        reply_to_ids = reply_to_ids or set()
-
-        discovered_gone_ids = set()
-
-        total_found = 0
-        total_deleted = 0
-        total_failed = 0
-        channel_results = []
-
-        text_channels = [ch for ch in guild.channels if isinstance(ch, discord.TextChannel)]
-        total_channels = len(text_channels)
-        last_status_update = 0.0
-
-        for i, channel in enumerate(text_channels, 1):
-            perms = channel.permissions_for(guild.me)
-            if not perms.read_message_history:
-                channel_results.append((channel.name, 0, 0, 0, "no read permission"))
+        status = await ctx.send("Scanning all text channels. Nothing is deleted yet.")
+        listed, lines, skipped, known = [], [], [], {}
+        last_update = time.monotonic()
+        channels = ctx.guild.text_channels
+        for i, channel in enumerate(channels, 1):
+            perms = channel.permissions_for(ctx.guild.me)
+            if not (perms.read_message_history and perms.manage_messages):
+                skipped.append(f"#{channel.name}: missing Read Message History or Manage Messages")
                 continue
-            if not dry and not perms.manage_messages:
-                channel_results.append((channel.name, 0, 0, 0, "no manage_messages permission"))
-                continue
-
-            now = time.monotonic()
-            if i == total_channels or now - last_status_update >= 4.0:
+            if time.monotonic() - last_update >= 4.0:
+                last_update = time.monotonic()
                 try:
-                    await status.edit(
-                        content=f"**[{mode}]** Scanning channel {i}/{total_channels}: #{channel.name}... "
-                               f"({total_found} found so far)"
-                    )
-                    last_status_update = now
-                except discord.HTTPException:
+                    await status.edit(content=f"Scanning channel {i}/{len(channels)}: "
+                                              f"{len(listed)} found. Nothing is deleted yet.")
+                except _REQUEST_ERRORS:
                     pass
-
-            ch_found = 0
-            ch_deleted = 0
-            ch_failed = 0
-            to_delete = []
-
             try:
                 async for message in channel.history(limit=None, oldest_first=True):
-                    should_delete = False
-                    reason = None
+                    if message.id == status.id:
+                        continue
+                    match = await self._match(message, known, author_id, gone_authors,
+                                              reply_to_id, reply_to_gone)
+                    if match:
+                        reason, gone_id = match
+                        listed.append((message, gone_id))
+                        lines.append(f"{message.created_at:%Y-%m-%d %H:%M} #{channel.name} "
+                                     f"author {message.author.id} {reason} {message.jump_url}")
+                        if len(listed) == MAX_LISTED:
+                            break
+            except _REQUEST_ERRORS as exc:
+                skipped.append(f"#{channel.name}: scan stopped early ({type(exc).__name__})")
+            if len(listed) == MAX_LISTED:
+                break
 
-                    if message.author.id in target_author_ids:
-                        should_delete = True
-                        reason = "author match"
+        self.logger.info("Cleanup scan by %s in guild %s: %s listed, %s channels skipped",
+                         ctx.author.id, ctx.guild.id, len(listed), len(skipped))
+        text = f"Found {len(listed)} messages. Nothing has been deleted."
+        if len(listed) == MAX_LISTED:
+            text += f" The scan stopped at {MAX_LISTED}; run it again afterwards for the rest."
+        if skipped:
+            text += f" {len(skipped)} channels were not fully scanned."
+        extra = {}
+        if lines or skipped:
+            report = "\n".join(lines + ["", "Not fully scanned:"] * bool(skipped) + skipped)
+            extra["file"] = discord.File(io.BytesIO(report.encode()), "cleanup.txt")
+            text += " The full list is attached."
+        if listed and not options:
+            extra["view"] = _DeleteListedView(self, ctx, listed)
+        message = await ctx.send(text, **extra)
+        if "view" in extra:
+            extra["view"].message = message
+        await status.delete(delay=0)
 
-                    if not should_delete and gone_authors:
-                        if message.author.id not in member_ids and not message.author.bot:
-                            should_delete = True
-                            reason = "gone author"
-                            discovered_gone_ids.add(message.author.id)
-
-                    if not should_delete and message.reference and message.reference.resolved:
-                        ref = message.reference.resolved
-                        if isinstance(ref, discord.Message):
-                            if ref.author.id in reply_to_ids:
-                                should_delete = True
-                                reason = "reply to target"
-                            elif reply_to_gone and ref.author.id not in member_ids and not ref.author.bot:
-                                should_delete = True
-                                reason = "reply to gone user"
-                                discovered_gone_ids.add(ref.author.id)
-
-                    if should_delete:
-                        ch_found += 1
-                        to_delete.append((message, reason))
-
-            except discord.Forbidden:
-                channel_results.append((channel.name, 0, 0, 0, "forbidden"))
+    async def _delete_listed(self, ctx, listed):
+        deleted = missing = kept = failed = 0
+        for message, gone_id in listed:
+            if gone_id and ctx.guild.get_member(gone_id):
+                kept += 1
                 continue
-            except discord.HTTPException as e:
-                channel_results.append((channel.name, ch_found, 0, 0, f"error: {e}"))
-                continue
-
-            if not dry and to_delete:
-                for message, reason in to_delete:
-                    try:
-                        await message.delete()
-                        ch_deleted += 1
-                    except discord.NotFound:
-                        ch_deleted += 1
-                    except (discord.Forbidden, discord.HTTPException) as e:
-                        ch_failed += 1
-                        self.logger.warning(
-                            f"Cleanup: failed to delete message {message.id} in #{channel.name}: {e}"
-                        )
-
-            total_found += ch_found
-            total_deleted += ch_deleted
-            total_failed += ch_failed
-
-            if ch_found > 0:
-                note = ""
-                if not dry:
-                    note = f" (deleted {ch_deleted}, failed {ch_failed})"
-                channel_results.append((channel.name, ch_found, ch_deleted, ch_failed, note))
-
-        lines = [f"**[{mode}] Cleanup complete.**\n"]
-
-        if target_author_ids:
-            lines.append(f"Target user IDs: {', '.join(str(x) for x in target_author_ids)}")
-        if gone_authors:
-            lines.append(f"Scanned for gone authors: yes")
-        if reply_to_ids:
-            lines.append(f"Reply-to target IDs: {', '.join(str(x) for x in reply_to_ids)}")
-        if reply_to_gone:
-            lines.append(f"Scanned for replies to gone users: yes")
-        if discovered_gone_ids:
-            lines.append(f"Gone user IDs discovered: {', '.join(str(x) for x in discovered_gone_ids)}")
-
-        lines.append(f"\n**Total messages {'found' if dry else 'processed'}:** {total_found}")
-        if not dry:
-            lines.append(f"**Deleted:** {total_deleted}")
-            if total_failed:
-                lines.append(f"**Failed:** {total_failed}")
-
-        if channel_results:
-            lines.append("\n**Per-channel breakdown:**")
-            for name, found, deleted, failed, note in channel_results:
-                if dry:
-                    lines.append(f"  #{name}: {found} messages{note}")
-                else:
-                    lines.append(f"  #{name}: {found} found{note}")
-        else:
-            lines.append("\nNo matching messages found in any channel.")
-
-        if dry and total_found > 0:
-            lines.append(f"\n*Run again without `--dry` to delete these messages.*")
-
-        summary = "\n".join(lines)
-
-        if len(summary) <= 2000:
-            await status.edit(content=summary)
-        else:
-            from core.messages import recursive_split
-            chunks = recursive_split(summary, 2000)
-            await status.edit(content=chunks[0])
-            for chunk in chunks[1:]:
-                await ctx.send(chunk)
-
-        self.logger.info(
-            f"Cleanup [{mode}] by {ctx.author} (ID: {ctx.author.id}): "
-            f"found={total_found} deleted={total_deleted} failed={total_failed} "
-            f"author_ids={target_author_ids} gone={gone_authors} "
-            f"reply_to={reply_to_ids} reply_to_gone={reply_to_gone}"
-        )
+            try:
+                await message.delete()
+                deleted += 1
+            except discord.NotFound:
+                missing += 1
+            except _REQUEST_ERRORS as exc:
+                failed += 1
+                self.logger.warning("Cleanup could not delete message %s: %r", message.id, exc)
+        self.logger.info("Cleanup by %s in guild %s: deleted=%s missing=%s kept=%s failed=%s",
+                         ctx.author.id, ctx.guild.id, deleted, missing, kept, failed)
+        text = f"Cleanup finished: {deleted} deleted."
+        if missing:
+            text += f" {missing} were already gone."
+        if kept:
+            text += f" {kept} were kept because the person came back."
+        if failed:
+            text += f" {failed} could not be deleted; see the log."
+        await ctx.send(text)
 
 
 async def setup(bot):

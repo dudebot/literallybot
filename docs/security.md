@@ -107,6 +107,11 @@ may still open any op to everyone; the prompt only makes sure it is on purpose.
   guild; DM and GLOBAL ops cannot enter a guild agent's tool universe.
 - Guild-channel visibility and message-history checks still apply. Private
   thread reads require membership or Manage Threads, verified against Discord.
+  Guild-wide lists of channels, permission overwrites and webhooks leave out
+  channels the invoking user cannot see, and those webhooks cannot be used.
+- Reaction roles never hand out a role that grants moderation permissions, in
+  the server or through a channel overwrite. This is checked at setup and at
+  every reaction.
 - SELF ownership and target-resolution rules still apply; see Invoker-only
   tools below. SELF tools are unavailable through MCP.
 - Discord itself enforces the bot's permissions, hierarchy and API limits.

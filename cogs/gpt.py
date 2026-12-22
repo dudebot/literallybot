@@ -481,7 +481,8 @@ class Gpt(commands.Cog):
                 except ModelHTTPError as e:
                     if tool_called or e.status_code != 400 or not any(m.get("images") for m in api_messages):
                         raise
-                    self.logger.warning("provider rejected image input, retrying without images: %s", e)
+                    self.logger.warning("provider rejected image input, retrying without images: %s",
+                                        self.llm.error_details(e))
                     api_messages = strip_images(
                         api_messages, "[SYSTEM] The attached image could not be processed. "
                                       "Say briefly that you could not view it.")
@@ -518,9 +519,10 @@ class Gpt(commands.Cog):
                     await ctx.send(chunk, allowed_mentions=reply_mentions)
 
             except Exception as e:
-                self.logger.error(f"AI API error: {e}", exc_info=True)
+                self.logger.error("AI request to %s failed: %s", provider_config['provider'],
+                                  self.llm.error_details(e))
                 self._refund_last_call(ctx)
-                await ctx.send(f"Error calling {provider_config['provider']} API: {str(e)}")
+                await ctx.send("The AI request failed; the bot operator can find the details in the log.")
                 return
 
     async def _run_agentic(self, ctx, provider_config, api_messages, metadata, question, tool_names,
@@ -715,8 +717,8 @@ class Gpt(commands.Cog):
             else:
                 lines.append(f"Could not auto-discover models. You can add them manually with {key_usage_hint}")
         except Exception as e:
-            self.logger.error(f"Model discovery failed for {provider}: {e}", exc_info=True)
-            lines.append(f"API key saved, but model discovery failed: {str(e)}")
+            self.logger.error("Model discovery failed for %s: %s", provider, self.llm.error_details(e))
+            lines.append("API key saved, but model discovery failed; the details are in the log.")
 
         return lines
 

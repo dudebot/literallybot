@@ -1,6 +1,7 @@
 import asyncio
 from copy import deepcopy
 from datetime import timedelta
+from functools import partial
 from types import SimpleNamespace
 from typing import Literal
 
@@ -10,12 +11,43 @@ from discord.ext import commands
 
 from core.ops import OpParam, OpScope, ParamKind, op
 from core.permissions import is_admin
-from core.panels import panel_slash_pin
+from core.panels import InvokerOnlyView, panel_slash_pin
 from core.event_logging import registry as event_registry, report
 
 KEY = "honeypot"
 DEFAULT_MINUTES = 10
 REASON = "Honeypot triggered"
+
+
+class _ArmView(InvokerOnlyView, discord.ui.View):
+    expiry_text = "Not armed: the confirmation expired."
+
+    def __init__(self, cog, invoker_id, guild, options):
+        super().__init__(timeout=120)
+        self.cog = cog
+        self.invoker_id = invoker_id
+        self.guild = guild
+        self.options = options
+
+    @discord.ui.button(label="Arm the trap", style=discord.ButtonStyle.danger)
+    async def arm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await interaction.response.defer()
+        if not is_admin(interaction):
+            text = "Not armed: you are no longer a bot admin."
+        else:
+            try:
+                text = self.cog._configuration_message(
+                    await self.cog.configure(self.guild, enabled=True, **self.options))
+            except ValueError as exc:
+                text = f"Not armed: {exc}"
+        await interaction.edit_original_response(content=text, view=None,
+                                                 allowed_mentions=discord.AllowedMentions.none())
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await interaction.response.edit_message(content="Not armed.", view=None)
 
 
 class Honeypot(commands.Cog):
@@ -45,29 +77,32 @@ class Honeypot(commands.Cog):
         if not guild.me.guild_permissions.manage_roles:
             raise ValueError("I need Manage Roles to assign the selected role.")
 
-    async def configure(self, guild, channel, role=None, enabled=True,
-                        minutes=DEFAULT_MINUTES, strip_all_other_roles=False):
+    def _armed_settings(self, guild, channel, role, minutes, strip_all_other_roles):
         if type(minutes) is not int or not 0 <= minutes <= 10080:
             raise ValueError("Cleanup must be 0–10080 whole minutes (0 deletes only the trigger).")
-        settings = self._settings(guild)
+        if not isinstance(channel, discord.TextChannel) or channel.guild.id != guild.id:
+            raise ValueError("Choose a text channel in this server.")
+        role = guild.get_role(role.id if role else self._settings(guild).get("role_id", 0))
+        self._validate_role(guild, role)
+        permissions = channel.permissions_for(guild.me)
+        if not (permissions.view_channel and permissions.read_message_history and permissions.manage_messages):
+            raise ValueError("I need View Channel, Read Message History, and Manage Messages in the trap.")
+        return {"enabled": True, "channel_id": channel.id, "role_id": role.id,
+                "minutes": minutes, "strip_all_other_roles": bool(strip_all_other_roles)}
+
+    async def configure(self, guild, channel=None, role=None, *, enabled,
+                        minutes=DEFAULT_MINUTES, strip_all_other_roles=False):
         if enabled:
-            if not isinstance(channel, discord.TextChannel) or channel.guild.id != guild.id:
-                raise ValueError("Choose a text channel in this server.")
-            role = role or guild.get_role(settings.get("role_id", 0))
-            self._validate_role(guild, role)
-            permissions = channel.permissions_for(guild.me)
-            if not (permissions.view_channel and permissions.read_message_history and permissions.manage_messages):
-                raise ValueError("I need View Channel, Read Message History, and Manage Messages in the trap.")
-            settings = {"enabled": True, "channel_id": channel.id, "role_id": role.id,
-                        "minutes": minutes, "strip_all_other_roles": bool(strip_all_other_roles)}
+            settings = self._armed_settings(guild, channel, role, minutes, strip_all_other_roles)
         else:
+            settings = self._settings(guild)
             settings["enabled"] = False
         self.bot.config.set(guild.id, KEY, settings)
         await asyncio.to_thread(self.bot.config.flush)
         result = {"status": "enabled" if enabled else "disabled"}
         if enabled:
-            result.update(channel_id=str(channel.id), role_id=str(role.id), minutes=minutes,
-                          strip_all_other_roles=bool(strip_all_other_roles))
+            result.update(channel_id=str(settings["channel_id"]), role_id=str(settings["role_id"]),
+                          minutes=minutes, strip_all_other_roles=settings["strip_all_other_roles"])
         return result
 
     async def _report(self, guild, text):
@@ -172,6 +207,8 @@ class Honeypot(commands.Cog):
     async def on_message(self, message):
         if message.guild is None or not isinstance(message.author, discord.Member):
             return
+        if message.type not in (discord.MessageType.default, discord.MessageType.reply):
+            return
         settings = self._settings(message.guild)
         if (not settings.get("enabled") or not settings.get("channel_id")
                 or settings["channel_id"] not in (message.channel.id, getattr(message.channel, "parent_id", None))
@@ -226,20 +263,21 @@ class Honeypot(commands.Cog):
         "Does not create resources or restore roles. Disabling retains saved settings and assigned roles.", confirm_everyone=True, scope=OpScope.GUILD, group="honeypot", group_label="Honeypot",
         params=[
             OpParam("channel", ParamKind.CHANNEL, "Existing trap text channel (explicit even when disabling)."),
+            OpParam("enabled", ParamKind.BOOLEAN, "true arms the trap at once; false disables it."),
             OpParam("role", ParamKind.ROLE, "Existing role; omit to reuse saved role.", required=False),
-            OpParam("enabled", ParamKind.BOOLEAN, "Enable or disable.", required=False, default=True),
             OpParam("minutes", ParamKind.INTEGER, "Message cleanup lookback; 0 deletes only the trigger.",
                     required=False, default=DEFAULT_MINUTES, minimum=0, maximum=10080),
             OpParam("strip_all_other_roles", ParamKind.BOOLEAN, "Remove other manageable roles after assignment.",
                     required=False, default=False),
         ],
     )
-    async def op_configure(self, ctx, channel, role=None, enabled=True,
+    async def op_configure(self, ctx, channel, enabled, role=None,
                            minutes=DEFAULT_MINUTES, strip_all_other_roles=False):
         guild = getattr(channel, "guild", None)
         if guild is None:
             raise ValueError("Choose a channel in a server.")
-        return await self.configure(guild, channel, role, enabled, minutes, strip_all_other_roles)
+        return await self.configure(guild, channel, role, enabled=enabled, minutes=minutes,
+                                    strip_all_other_roles=strip_all_other_roles)
 
     @staticmethod
     def _configuration_message(result):
@@ -249,38 +287,68 @@ class Honeypot(commands.Cog):
                 f"cleanup: {result['minutes']} minutes. Strip other roles: "
                 f"{'on' if result['strip_all_other_roles'] else 'off'}. Reports follow /logsettings → Server events.")
 
+    def _status(self, guild):
+        settings = self._settings(guild)
+        if not settings.get("channel_id"):
+            return "Honeypot is off and has never been set up here."
+        return (f"Honeypot is {'armed' if settings.get('enabled') else 'off'}. "
+                f"Channel: <#{settings['channel_id']}>. Role: <@&{settings.get('role_id')}>. "
+                f"Cleanup: {settings.get('minutes', DEFAULT_MINUTES)} minutes. Strip other roles: "
+                f"{'on' if settings.get('strip_all_other_roles') else 'off'}.")
+
+    async def _respond(self, send, guild, invoker_id, action, channel, role, minutes, strip):
+        extra = {}
+        if action == "status":
+            text = self._status(guild)
+        elif action == "disable":
+            text = self._configuration_message(await self.configure(guild, enabled=False))
+        else:
+            options = dict(channel=channel, role=role, minutes=minutes, strip_all_other_roles=strip)
+            try:
+                planned = self._armed_settings(guild, **options)
+            except ValueError as exc:
+                await send(str(exc))
+                return
+            options["role"] = guild.get_role(planned["role_id"])
+            extra["view"] = _ArmView(self, invoker_id, guild, options)
+            text = (f"Arm the trap in <#{planned['channel_id']}>? Anyone but a bot admin who posts there gets "
+                    f"<@&{planned['role_id']}>"
+                    + (", loses their other roles" if strip else "")
+                    + (f" and has their messages from the last {minutes} minutes deleted across the server."
+                       if minutes else " and has that message deleted."))
+        message = await send(text, allowed_mentions=discord.AllowedMentions.none(), **extra)
+        if extra:
+            extra["view"].message = message
+
     @app_commands.command(name="honeypot", description="Configure a trap that assigns a role and deletes recent messages")
     @app_commands.guild_only()
     @panel_slash_pin()
     @app_commands.check(is_admin)
-    @app_commands.describe(action="Enable (default) or disable", role="Existing role (required on first enable)",
+    @app_commands.describe(action="Show the current trap (default), enable or disable", role="Existing role (required on first enable)",
                            channel="Existing trap text channel (default: here)",
                            minutes="Cleanup lookback in minutes (default 10; 0 deletes only the trigger)",
                            strip_all_other_roles="Remove other manageable roles after assigning the role (default false)")
     async def honeypot_slash(self, interaction: discord.Interaction,
-                             action: Literal["enable", "disable"] = "enable",
+                             action: Literal["status", "enable", "disable"] = "status",
                              role: discord.Role = None, channel: discord.TextChannel = None,
                              minutes: app_commands.Range[int, 0, 10080] = DEFAULT_MINUTES,
                              strip_all_other_roles: bool = False):
         await interaction.response.defer(ephemeral=True)
-        try:
-            result = await self.configure(interaction.guild, channel or interaction.channel, role,
-                                          action == "enable", minutes, strip_all_other_roles)
-        except ValueError as exc:
-            await interaction.followup.send(str(exc), ephemeral=True)
-            return
-        await interaction.followup.send(self._configuration_message(result), ephemeral=True,
-                                        allowed_mentions=discord.AllowedMentions.none())
+        await self._respond(partial(interaction.followup.send, ephemeral=True, wait=True),
+                            interaction.guild, interaction.user.id, action,
+                            channel or interaction.channel, role, minutes, strip_all_other_roles)
 
     @commands.command(name="honeypot", hidden=True)
     @commands.guild_only()
     @commands.check(is_admin)
     async def honeypot_prefix(self, ctx, *, args: str = ""):
-        """!honeypot [enable|disable] [@role] [#channel] [minutes] [true|false]"""
+        """Show the trap, or !honeypot enable|disable [@role] [#channel] [minutes] [true|false]"""
         parts = args.split()
-        action = parts.pop(0).lower() if parts and parts[0].lower() in ("enable", "disable") else "enable"
+        action = parts.pop(0).lower() if parts else "status"
         channel, role, minutes, strip = ctx.channel, None, DEFAULT_MINUTES, False
         try:
+            if action not in ("status", "enable", "disable") or (action != "enable" and parts):
+                raise ValueError("Unknown action or extra words.")
             if parts and parts[0].startswith("<@&"):
                 role = ctx.guild.get_role(int(parts.pop(0).removeprefix("<@&").removesuffix(">")))
                 if role is None:
@@ -297,14 +365,10 @@ class Honeypot(commands.Cog):
             if parts:
                 raise ValueError("Too many arguments.")
         except ValueError:
-            await ctx.send("Usage: !honeypot [enable|disable] [@role] [#channel] [minutes] [true|false]")
+            await ctx.send("Usage: `!honeypot`, `!honeypot disable`, or "
+                           "`!honeypot enable [@role] [#channel] [minutes] [true|false]`")
             return
-        try:
-            result = await self.configure(ctx.guild, channel, role, action == "enable", minutes, strip)
-        except ValueError as exc:
-            await ctx.send(str(exc))
-            return
-        await ctx.send(self._configuration_message(result), allowed_mentions=discord.AllowedMentions.none())
+        await self._respond(ctx.send, ctx.guild, ctx.author.id, action, channel, role, minutes, strip)
 
 
 async def setup(bot):
