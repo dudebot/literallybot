@@ -683,8 +683,6 @@ cannot supply a password. `Restart=always` relaunches a killed process.
   the global `disabled_cogs` config list. These write config only and bind at
   the next restart. A disabled cog stays on disk but is skipped by startup
   until re-enabled.
-- This is how downstream forks of this codebase carry upstream cogs without
-  running them — disable, don't delete, so upstream merges stay clean.
 - Only IDs in `core.cog_discovery.PROTECTED_COGS` are exempt: `control` and
   `admin`. Operator controls show the protection reason; manually listing these
   IDs in `disabled_cogs` cannot remove the recovery path.

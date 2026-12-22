@@ -27,9 +27,7 @@ SDK survives only in `discover_models` (pydantic-ai has no model-listing
 API). Since then:
 
 - `chat_stream` was removed outright on main rather than kept fixed
-  (`0e63bd0` — no live caller ever existed). Where a `chat_stream` exists
-  (older lineages), it must resolve keys via `_resolve_api_key` exactly like
-  `chat()`.
+  (`0e63bd0` — no live caller ever existed).
 - The deferred in-bot agent loop lane shipped (`c498ebf`/`54888e7`), gated
   behind `gpt_agentic_enabled` + `!setagentic`.
 - The MCP ops server is wired to the real registry with mention suppression
