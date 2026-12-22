@@ -213,15 +213,10 @@ keys, and the MCP bearer token — so the store is owner-only on disk:
 - `configs/` is chmod **0700** at `Config.__init__`, on every start. That
   re-tightens an existing install too: `os.makedirs(mode=...)` is ignored when
   the directory already exists, so the mode is set explicitly either way.
-- Every config file lands **0600**. Saves use the temporary-file replacement
-  described above; the
-  temp file is *created* with `os.open(..., 0o600)` **and `fchmod`'d on the
-  open descriptor before any content is written**, so a secret is never on
-  disk under a looser mode. Both steps are needed: O_CREAT's mode is masked by
-  umask, and is ignored outright when the temp file already exists — a
-  leftover `.tmp` from a previous crash keeps its old, possibly
-  world-readable, mode. The landed file's mode is re-pinned after the rename.
-- Both calls are **best-effort**: a filesystem that can't represent POSIX modes
+- Every config file lands **0600**. A save writes a new uniquely named temp
+  file, created 0600, and renames it over the old one. Existing files are set
+  to 0600 at startup. Temp files left by a crash are removed at a later start.
+- The mode changes are **best-effort**: a filesystem that can't represent POSIX modes
   (a Windows share, some container volume mounts) is a downgrade in hardening,
   not a reason to refuse to start, so `OSError` is swallowed.
 
@@ -277,10 +272,13 @@ Check `ctx.guild` if you need to handle DMs differently.
 Each file must contain a UTF-8 JSON object. An invalid document stops startup.
 While running, the bot checks for new or modified files every two seconds.
 A bad reload leaves the current document in memory and reports the error.
-A valid reload replaces the whole scope and clears its pending writes.
+A valid reload replaces the whole scope, except settings the bot changed and
+has not saved yet: those are kept and saved with it. Restoring an older copy of
+a file counts as a change.
 
-Use a panel for routine changes. An external editor and the bot can overwrite
-each other’s changes between polls. For maintenance, stop the bot cleanly,
+Use a panel for routine changes. A save first picks up an external edit, so
+neither side's changes to other keys are lost, but an edit landing in the
+instant of the save can be. An invalid edit is replaced by the next save. For maintenance, stop the bot cleanly,
 preserve unrelated settings and owner-only permissions, then restart. To
 reset a key, remove it through the editor. Deleting the file leaves the live
 document in memory.
@@ -339,9 +337,10 @@ For clean shutdown (flush pending writes, cancel timers):
 config.shutdown()
 ```
 
-Called from `bot.py`'s finalizer on normal Python shutdown. Use `!restart` or
-the documented graceful shell signal; SIGTERM/SIGKILL do not guarantee that
-Python finalizers run, so pending buffered writes can be lost.
+Called from `bot.py`'s finalizer. `!restart`, SIGINT and SIGTERM all save
+pending changes first and then close, waiting for running downloads. If closing
+takes over a minute, the process saves again and exits with status 1. SIGKILL loses
+changes from the last few seconds.
 
 ## Manual Flush
 
@@ -351,9 +350,12 @@ Force immediate write of all pending changes:
 config.flush()
 ```
 
-Use this to finish pending writes before a dependent action. A flush skips
-`fsync`, so power loss can still lose data. Other processes can still overwrite
-the file.
+Use this to finish pending writes before a dependent action. It raises if a
+file could not be written. Failed saves stay pending and are retried every five
+seconds; one failing file does not hold back the others. The problem is logged
+once, and again when it clears. Each file is synced to disk before it replaces
+the old one, so a crash or power loss leaves the old or the new version, never
+a cut-off one. `set()` refuses values JSON cannot store.
 
 ### Model cache policy
 
@@ -397,8 +399,7 @@ The callback receives a deep copy, may modify it and return a result, and must n
 call Config methods. A callback or save failure leaves the previous in-memory
 state intact. Use this for balances and associated reservation receipts rather
 than multiple independent `set_user` calls; ordinary settings can keep using the
-existing deferred-save API. This uses the existing temporary-file rename; it
-is not an fsync-backed power-loss durability guarantee.
+existing deferred-save API.
 
 MCP binding is configured at startup with `MCP_OPS_HOST` (default `127.0.0.1`). Wildcard binds also require `MCP_OPS_TRUSTED_HOSTS`, a comma-separated list of client-facing IPs or hostnames. See [security](security.md#mcp-ops-server).
 

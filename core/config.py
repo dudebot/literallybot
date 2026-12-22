@@ -1,15 +1,27 @@
-import os, json
+import json
+import logging
+import os
+import tempfile
+import time
+from copy import deepcopy
 from threading import Timer, Lock
+
+logger = logging.getLogger(__name__)
 
 DIR_MODE = 0o700
 FILE_MODE = 0o600
 
 
-def _harden(path, mode):
+def harden(path, mode):
     try:
         os.chmod(path, mode)
     except OSError:
         pass
+
+
+def _signature(path):
+    info = os.stat(path)
+    return info.st_mtime_ns, info.st_size, info.st_ino
 
 
 def _read_document(path):
@@ -27,32 +39,45 @@ class Config:
     def __init__(self, config_dir='configs'):
         self.config_dir = config_dir
         os.makedirs(self.config_dir, mode=DIR_MODE, exist_ok=True)
-        _harden(self.config_dir, DIR_MODE)
+        harden(self.config_dir, DIR_MODE)
         self._configs = {}
-        self._dirty_configs = set()
-        self._file_mtimes = {}
+        self._unsaved = {}
+        self._signatures = {}
+        self._problems = {}
         self._save_timer = None
         self._reload_timer = None
+        self._closed = False
         self._save_delay = 5.0
         self._reload_delay = 2.0
         self._lock = Lock()
+        self._file_lock = Lock()
         self._data_lock = Lock()
         self._load_all()
         self._schedule_reload()
 
     def _load_all(self):
         for fname in os.listdir(self.config_dir):
+            path = os.path.join(self.config_dir, fname)
+            if '.json.' in fname and fname.endswith('.tmp'):
+                self._remove_abandoned(path)
             if not fname.endswith('.json'):
                 continue
-            path = os.path.join(self.config_dir, fname)
-            data = _read_document(path)
+            harden(path, FILE_MODE)
             config_id = fname[:-5]
-            self._configs[config_id] = data
-            self._file_mtimes[config_id] = os.path.getmtime(path)
+            self._signatures[config_id] = _signature(path)
+            self._configs[config_id] = _read_document(path)
 
         if 'global' not in self._configs:
             self._configs['global'] = {}
-            self._immediate_save('global')
+            self._write('global', '{}')
+
+    @staticmethod
+    def _remove_abandoned(path):
+        try:
+            if time.time() - os.path.getmtime(path) > 60:
+                os.remove(path)
+        except OSError:
+            pass
 
     def _resolve_config_id(self, ctx, scope='guild'):
         if scope == 'global' or ctx is None:
@@ -74,36 +99,62 @@ class Config:
         else:
             raise ValueError(f"Invalid scope: {scope}")
 
-    def _immediate_save(self, config_id):
-        fname = f'{config_id}.json'
-        path = os.path.join(self.config_dir, fname)
-        temp_path = path + '.tmp'
+    def _path(self, config_id):
+        return os.path.join(self.config_dir, f'{config_id}.json')
 
+    def _write(self, config_id, text):
+        path = self._path(config_id)
+        fd, temp_path = tempfile.mkstemp(
+            prefix=f'{config_id}.json.', suffix='.tmp', dir=self.config_dir)
         try:
-            fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, FILE_MODE)
             with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                try:
-                    os.fchmod(f.fileno(), FILE_MODE)
-                except (OSError, AttributeError):
-                    pass
-                json.dump(self._configs.get(config_id, {}), f, indent=4)
-
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            signature = _signature(temp_path)
             os.replace(temp_path, path)
-            _harden(path, FILE_MODE)
+        except BaseException:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+            raise
+        self._signatures[config_id] = signature
 
-            self._file_mtimes[config_id] = os.path.getmtime(path)
+    def _changed_on_disk(self, config_id):
+        try:
+            return _signature(self._path(config_id)) != self._signatures.get(config_id)
+        except OSError:
+            return False
 
-        except Exception as e:
-            if os.path.exists(temp_path):
-                try:
-                    os.remove(temp_path)
-                except:
-                    pass
-            raise e
+    def _report(self, config_id, problem):
+        if problem != self._problems.get(config_id):
+            if problem:
+                logger.error("Config %s.json: %s", config_id, problem)
+            else:
+                logger.info("Config %s.json: the problem above is over", config_id)
+        self._problems[config_id] = problem
+
+    def _save(self, config_id):
+        with self._file_lock:
+            if self._changed_on_disk(config_id):
+                self._reload(config_id)
+            with self._data_lock:
+                if config_id not in self._unsaved:
+                    return
+                text = json.dumps(self._configs[config_id], indent=4)
+                keys = self._unsaved.pop(config_id)
+            try:
+                self._write(config_id, text)
+            except BaseException:
+                with self._data_lock:
+                    self._unsaved.setdefault(config_id, set()).update(keys)
+                raise
+            self._report(config_id, None)
 
     def _schedule_save(self):
         with self._lock:
-            if self._save_timer:
+            if self._save_timer or self._closed:
                 return
             self._save_timer = Timer(self._save_delay, self._timer_flush)
             self._save_timer.daemon = True
@@ -112,20 +163,28 @@ class Config:
     def _timer_flush(self):
         with self._lock:
             self._save_timer = None
-            self._flush_all()
+        if self._flush_all():
+            self._schedule_save()
 
     def _flush_all(self):
-        with self._data_lock:
-            for config_id in list(self._dirty_configs):
-                self._immediate_save(config_id)
-                self._dirty_configs.discard(config_id)
+        with self._file_lock, self._data_lock:
+            pending = list(self._unsaved)
+        failed = None
+        for config_id in pending:
+            try:
+                self._save(config_id)
+            except Exception as exc:
+                reason = getattr(exc, "strerror", None) or exc
+                self._report(config_id, f"not saved: {type(exc).__name__}: {reason}")
+                failed = exc
+            time.sleep(0.001)
+        return failed
 
     def flush(self):
-        with self._lock:
-            if self._save_timer:
-                self._save_timer.cancel()
-                self._save_timer = None
-            self._flush_all()
+        failed = self._flush_all()
+        if failed:
+            self._schedule_save()
+            raise failed
 
     def guild_ids(self):
         with self._data_lock:
@@ -143,11 +202,12 @@ class Config:
             return cfg.get(key, default)
 
     def set(self, ctx, key, value, scope='guild'):
+        json.dumps({key: value})
         config_id = self._resolve_config_id(ctx, scope)
         with self._data_lock:
             cfg = self._configs.setdefault(config_id, {})
             cfg[key] = value
-            self._dirty_configs.add(config_id)
+            self._unsaved.setdefault(config_id, set()).add(key)
         self._schedule_save()
 
     def rem(self, ctx, key, scope='guild'):
@@ -155,7 +215,7 @@ class Config:
         with self._data_lock:
             if config_id in self._configs and key in self._configs[config_id]:
                 del self._configs[config_id][key]
-                self._dirty_configs.add(config_id)
+                self._unsaved.setdefault(config_id, set()).add(key)
                 removed = True
             else:
                 removed = False
@@ -175,23 +235,24 @@ class Config:
         self.set(ctx, key, value, scope='user')
 
     def update_user(self, ctx, mutate):
-        from copy import deepcopy
         config_id = self._resolve_config_id(ctx, 'user')
-        with self._lock:
+        with self._file_lock:
+            if self._changed_on_disk(config_id):
+                self._reload(config_id)
             with self._data_lock:
                 previous = self._configs.get(config_id)
                 updated = deepcopy(previous or {})
                 result = mutate(updated)
                 self._configs[config_id] = updated
                 try:
-                    self._immediate_save(config_id)
+                    self._write(config_id, json.dumps(updated, indent=4))
                 except Exception:
                     if previous is None:
                         self._configs.pop(config_id, None)
                     else:
                         self._configs[config_id] = previous
                     raise
-                self._dirty_configs.discard(config_id)
+                self._unsaved.pop(config_id, None)
                 return result
 
     def rem_user(self, ctx, key):
@@ -214,57 +275,50 @@ class Config:
 
     def _schedule_reload(self):
         with self._lock:
-            if self._reload_timer:
-                self._reload_timer.cancel()
+            if self._closed:
+                return
             self._reload_timer = Timer(self._reload_delay, self._timer_reload)
             self._reload_timer.daemon = True
             self._reload_timer.start()
 
     def _timer_reload(self):
         try:
-            with self._lock:
-                self._check_external_changes()
+            self._check_external_changes()
         finally:
             self._schedule_reload()
 
-    def _merge_configs(self, config_id, external_data):
+    def _reload(self, config_id):
+        path = self._path(config_id)
+        try:
+            signature = _signature(path)
+            data = _read_document(path)
+        except (OSError, ValueError) as exc:
+            self._report(config_id, f"external change not loaded, and the next save replaces it: {exc}")
+            return
         with self._data_lock:
-            self._configs[config_id] = external_data.copy()
-            self._dirty_configs.discard(config_id)
+            current = self._configs.get(config_id, {})
+            for key in self._unsaved.get(config_id, ()):
+                if key in current:
+                    data[key] = current[key]
+                else:
+                    data.pop(key, None)
+            self._configs[config_id] = data
+        self._signatures[config_id] = signature
+        self._report(config_id, None)
+        logger.info("Loaded %s.json after an external change", config_id)
 
     def _check_external_changes(self):
         for fname in os.listdir(self.config_dir):
-            if not fname.endswith('.json'):
-                continue
-
-            config_id = fname[:-5]
-            path = os.path.join(self.config_dir, fname)
-
-            try:
-                current_mtime = os.path.getmtime(path)
-
-                is_new = config_id not in self._file_mtimes
-                is_modified = not is_new and current_mtime > self._file_mtimes[config_id]
-
-                if is_new or is_modified:
-                    external_data = _read_document(path)
-
-                    self._merge_configs(config_id, external_data)
-
-                    self._file_mtimes[config_id] = current_mtime
-
-                    action = "Loaded new" if is_new else "Reloaded"
-                    print(f"[Config] {action} {config_id}.json due to external changes")
-
-            except (OSError, ValueError) as e:
-                print(f"[Config] Error reloading {config_id}.json: {e}")
+            if fname.endswith('.json'):
+                with self._file_lock:
+                    if self._changed_on_disk(fname[:-5]):
+                        self._reload(fname[:-5])
 
     def shutdown(self):
         with self._lock:
-            if self._save_timer:
-                self._save_timer.cancel()
-                self._save_timer = None
-            if self._reload_timer:
-                self._reload_timer.cancel()
-                self._reload_timer = None
-            self._flush_all()
+            self._closed = True
+            for timer in (self._save_timer, self._reload_timer):
+                if timer:
+                    timer.cancel()
+            self._save_timer = self._reload_timer = None
+        self._flush_all()

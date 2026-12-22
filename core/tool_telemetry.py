@@ -3,14 +3,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, Iterator, Optional
 
+from core.jsonl import append_row
+
 TOOL_LOG_DIR = Path('logs/agent_tools')
 
 
 def record_run(row: Dict, logger=None):
     try:
-        TOOL_LOG_DIR.mkdir(parents=True, exist_ok=True)
-        with open(TOOL_LOG_DIR / f"{datetime.now():%Y-%m-%d}.jsonl", 'a') as f:
-            f.write(json.dumps(row) + '\n')
+        append_row(TOOL_LOG_DIR / f"{datetime.now():%Y-%m-%d}.jsonl", row)
     except Exception as error:
         if logger is not None:
             logger.warning(f"tool telemetry write failed: {error}")

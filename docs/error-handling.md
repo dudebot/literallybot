@@ -177,7 +177,8 @@ than guessing an admin level. Bot permission failures are errors, not user denia
 
 Both command frontends unwrap invocation failures for useful tracebacks, without
 mistaking an exception raised inside a command for a routine dispatcher refusal.
-Unknown-command local logs include the attempted name, user, guild, channel, and
+Input errors are logged by type, without the text. Unknown-command local logs
+include the attempted name (servers only), user, guild, channel, and
 source message link. The Discord toggle affects only Discord delivery.
 
 ## Log settings
@@ -215,7 +216,11 @@ preserved when another setting changes. See `error_logging` in
 
 ## Duplicate alerts
 
+A user whose `!` command fails always gets an answer: a denial, a cooldown, the
+command's usage, or a plain failure sentence. Unknown commands stay silent.
+
 The global interval applies per destination, source guild, category, command/event,
 exception type, and message. Unknown commands and denials also distinguish users,
 so one user's activity cannot hide another's. Local logs are not rate-limited.
+The next alert after the interval says how often the error repeated meanwhile.
 Failed sends are logged locally and do not consume the next retry's cooldown.

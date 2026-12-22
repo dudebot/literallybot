@@ -2,8 +2,11 @@ from discord.ext import commands
 import discord
 from dotenv import load_dotenv
 import os
+import signal
 import sys
-from core.config import Config
+import threading
+import time
+from core.config import Config, harden
 from core import bootstrap
 from core.dm_log import log_dm, row_from_message
 from core.ops import registry as ops_registry
@@ -15,15 +18,29 @@ from core.error_handler import (
 import logging
 from logging.handlers import RotatingFileHandler
 os.makedirs('logs', exist_ok=True)
+harden('logs', 0o700)
+
+
+class PrivateLogFile(RotatingFileHandler):
+    def _open(self):
+        stream = super()._open()
+        harden(self.baseFilename, 0o600)
+        return stream
+
+
 logging.basicConfig(level=logging.INFO,
     format='%(asctime)s %(levelname)s:%(name)s: %(message)s',
     handlers=[
-        RotatingFileHandler('logs/bot.log', maxBytes=5*1024*1024, backupCount=5),
+        PrivateLogFile('logs/bot.log', maxBytes=5*1024*1024, backupCount=5),
         logging.StreamHandler()
     ])
 logger = logging.getLogger(__name__)
 
 class LiterallyBot(commands.Bot):
+    async def close(self):
+        limit_shutdown_time()
+        await super().close()
+
     async def setup_hook(self):
         pending = getattr(self, "_pending_token", None)
         if pending:
@@ -72,6 +89,38 @@ bot = LiterallyBot(command_prefix='!', intents=discord.Intents.all(),
                    allowed_mentions=discord.AllowedMentions(everyone=False, roles=False))
 bot.logger = logger
 bot.config = Config()
+
+_exit_deadline = None
+
+
+def _save_and_exit():
+    def save():
+        try:
+            bot.config.flush()
+        except Exception:
+            logger.error("Settings could not be saved during shutdown")
+
+    for patience, grace in ((10, 60), (5, 0)):
+        saver = threading.Thread(target=save, daemon=True)
+        saver.start()
+        saver.join(patience)
+        time.sleep(grace)
+    os.write(2, b"Shutdown took too long; exiting now\n")
+    os._exit(1)
+
+
+def limit_shutdown_time():
+    global _exit_deadline
+    if _exit_deadline is None:
+        _exit_deadline = threading.Thread(target=_save_and_exit, daemon=True)
+        _exit_deadline.start()
+
+
+def handle_sigterm(signum, frame):
+    if _exit_deadline is None:
+        limit_shutdown_time()
+        signal.raise_signal(signal.SIGINT)
+
 
 async def load_cogs():
     from core.cog_discovery import list_cog_modules
@@ -136,12 +185,12 @@ async def on_message(message):
                 if ctx.valid:
                     logger.info(
                         f'Processing allowlisted bot-authored command from '
-                        f'{message.author} (ID: {message.author.id}): {message.content[:100]}'
+                        f'{message.author} (ID: {message.author.id}): {ctx.command}'
                     )
                     await bot.invoke(ctx)
         return
     if isinstance(message.channel, discord.DMChannel):
-        logger.info(f'Received DM from {message.author} (ID: {message.author.id}): {message.content}')
+        logger.info(f'Received DM from {message.author} (ID: {message.author.id})')
         try:
             log_dm(message.author.id, row_from_message(message, message.author.id))
         except Exception as dm_log_error:
@@ -154,7 +203,7 @@ async def on_command_error(ctx, error):
 
 @bot.event
 async def on_command(ctx):
-    logger.info(f'Command {ctx.command} invoked by {ctx.author} (ID: {ctx.author.id}) args={ctx.args} kwargs={ctx.kwargs}')
+    logger.info(f'Command {ctx.command} invoked by {ctx.author} (ID: {ctx.author.id})')
 
 @bot.event
 async def on_command_completion(ctx):
@@ -170,6 +219,8 @@ async def on_error(event, *args, **kwargs):
 
 if __name__ == "__main__":
     load_dotenv()
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, handle_sigterm)
 
     try:
         bootstrap.run_bot(bot)
@@ -179,5 +230,8 @@ if __name__ == "__main__":
         logger.critical('Bot terminated unexpectedly', exc_info=True)
         sys.exit(1)
     finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        limit_shutdown_time()
         bot.config.shutdown()
         logger.info('Config system shutdown complete')

@@ -33,7 +33,7 @@ class ErrorSeverity(Enum):
         self.emoji = emoji
 
 
-_error_history: dict[str, datetime] = {}
+_error_history: dict[str, tuple[datetime, int]] = {}
 
 _command_error_whitelist_hooks: list[Callable] = []
 
@@ -66,29 +66,19 @@ def _suppresses_command_not_found(bot, ctx, error) -> bool:
 _default_rate_limit_minutes = 5
 
 
-def _should_send_error(error_key: str, rate_limit_minutes: int = None) -> bool:
-    if rate_limit_minutes is None:
-        rate_limit_minutes = _default_rate_limit_minutes
-
+def _repeats_to_report(error_key: str, rate_limit_minutes: int) -> Optional[int]:
     now = datetime.now()
-    cutoff = now - timedelta(minutes=rate_limit_minutes)
+    interval = timedelta(minutes=rate_limit_minutes)
+    for key, (last_sent, _) in list(_error_history.items()):
+        if key != error_key and now - last_sent > max(interval, timedelta(days=1)):
+            del _error_history[key]
 
-    keys_to_remove = [key for key, last_sent in _error_history.items() if last_sent < cutoff]
-    for key in keys_to_remove:
-        del _error_history[key]
-
-    if error_key not in _error_history:
-        _error_history[error_key] = now
-        return True
-
-    last_sent = _error_history[error_key]
-    time_since_last = now - last_sent
-
-    if time_since_last >= timedelta(minutes=rate_limit_minutes):
-        _error_history[error_key] = now
-        return True
-    else:
-        return False
+    last_sent, repeats = _error_history.get(error_key, (None, 0))
+    if last_sent is not None and now - last_sent < interval:
+        _error_history[error_key] = (last_sent, repeats + 1)
+        return None
+    _error_history[error_key] = (now, 0)
+    return repeats
 
 
 def _create_error_key(error: Exception, context: str, category: ErrorCategory, guild_id: Optional[int] = None) -> str:
@@ -203,10 +193,12 @@ async def log_error_to_discord(
         if actor_id is not None and category in (
                 ErrorCategory.COMMAND_NOT_FOUND, ErrorCategory.COMMAND_DENIED):
             error_key += f":actor:{actor_id}"
-        if not _should_send_error(error_key, rate_limit):
+        repeats = _repeats_to_report(error_key, rate_limit)
+        if repeats is None:
             continue
+        note = f"Repeats since the last report: {repeats}" if repeats else None
         try:
-            await channel.send(embed=embed)
+            await channel.send(note, embed=embed)
             sent_channels.add(channel_id)
         except Exception:
             _error_history.pop(error_key, None)
@@ -309,7 +301,7 @@ def _determine_severity(error: Exception) -> ErrorSeverity:
 def _command_info(ctx, *, slash: bool, denial: bool, error) -> tuple[str, str]:
     cmd = getattr(ctx, "command", None)
     name = (getattr(cmd, "qualified_name", None) or getattr(cmd, "name", None)
-            or getattr(ctx, "invoked_with", None) or "unknown")
+            or (ctx.guild and getattr(ctx, "invoked_with", None)) or "unknown")
     actor = ctx.user if slash else ctx.author
     guild = ctx.guild
     info = (f"User: {actor} (ID: {actor.id})\n"
@@ -333,7 +325,10 @@ async def _report_command_error(bot, ctx, error, *, slash: bool, denial: bool):
                     app_commands.CommandInvokeError)) else error)
     name, info = _command_info(ctx, slash=slash, denial=denial, error=error)
     level = getattr(logging, severity.severity_name.upper())
-    bot.logger.log(level, "%s: %s\n%s", category.value, actual_error, info,
+    typed_text = isinstance(error, commands.UserInputError) or (
+        isinstance(error, commands.CommandNotFound) and ctx.guild is None)
+    bot.logger.log(level, "%s: %s\n%s", category.value,
+                   type(error).__name__ if typed_text else actual_error, info,
                    exc_info=(type(actual_error), actual_error, actual_error.__traceback__)
                    if severity in (ErrorSeverity.ERROR, ErrorSeverity.CRITICAL) else None)
     await log_error_to_discord(
@@ -374,10 +369,21 @@ async def handle_command_error(bot, ctx, error: Exception):
         return
     denial = _is_expected_prefix_denial(error)
     if denial:
+        message = prefix_denial_message(ctx, error)
+    elif isinstance(error, commands.CommandNotFound):
+        message = None
+    elif isinstance(error, commands.CommandOnCooldown):
+        message = f"Please try again in {error.retry_after:.0f} seconds."
+    elif isinstance(error, commands.UserInputError):
+        command = ctx.command
+        message = f"Usage: `{ctx.prefix}{command.qualified_name} {command.signature}`"
+    else:
+        message = "❌ Something went wrong running that command. The error has been logged."
+    if message:
         try:
-            await ctx.send(prefix_denial_message(ctx, error))
+            await ctx.send(message)
         except discord.HTTPException:
-            bot.logger.exception("Failed to send command denial")
+            bot.logger.warning("Could not answer a failed command in channel %s", ctx.channel.id)
     await _report_command_error(bot, ctx, error, slash=False, denial=denial)
 
 

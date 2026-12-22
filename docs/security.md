@@ -233,19 +233,12 @@ does not change it. Do not publish the port or front it with a public proxy.
   setup. `load_dotenv` only fills env vars that aren't already set, so a real
   `DISCORD_TOKEN` wins over a stale `.env` entry. `.env` and `.env.*` are
   gitignored.
-- **Config store file permissions.** `configs/` is chmod 0700 at every startup
-  and every config file lands 0600 — the temp file in the atomic tmp+rename is
-  created 0600 (`os.open`) *and* `fchmod`'d on the open descriptor before any
-  content is written, so a secret is never on disk under a looser mode. Both
-  are required: O_CREAT's mode is umask-masked and ignored entirely when the
-  temp file already exists, so a `.tmp` left by a previous crash would
-  otherwise keep its old world-readable mode while the new secret is written
-  into it. Best-effort: `OSError` is swallowed
-  so a filesystem without POSIX modes (Windows, some volume mounts) still runs.
-  This is the control that replaces a separate secrets file — there deliberately
-  is none (owner decision, #83): provider keys already shared `global.json` as
-  an accepted risk, and a second plaintext file is separation without a distinct
-  threat model.
+- **File permissions.** `configs/` is 0700 and every config file 0600, including
+  existing files, set at every startup. Temp files are created 0600, so a secret
+  is never on disk under a looser mode. `logs/` is 0700 and new log files 0600.
+  The general log leaves out DM text and what people type after a command; DM
+  transcripts are kept in `logs/dms/`. AI tool calls are logged with their
+  parameters.
 - **First-run superadmin.** On a first successful login with an empty/absent
   `superadmins` list, the Discord application owner (the *team owner* for
   team-owned apps, read from `Team.owner_id` — `application_info().owner` on a
@@ -322,8 +315,7 @@ does not change it. Do not publish the port or front it with a public proxy.
   registry level (a caller must pass an explicit `allowed_mentions` to ping).
 - [x] **Restrict filesystem access to `configs/`** so plaintext API keys and admin
   lists aren't world-readable — `configs/` is chmod 0700 at every startup and
-  every config file lands 0600; the atomic-save temp file is created 0600 and
-  `fchmod`'d before content is written (#83). Best-effort on non-POSIX
+  every config file lands 0600, as does its temp file (#83). Best-effort on non-POSIX
   filesystems.
 - [x] **Default the MCP server to loopback.** `MCP_OPS_HOST` is an explicit
   address or wildcard opt-in. DNS-rebinding Host/Origin checks stay on for

@@ -672,8 +672,7 @@ fi
 ```
 
 `$UNIT` is the name chosen by `scripts/install_service.sh` (the directory name
-by default). SIGINT lets the Python shutdown path flush buffered config;
-plain `kill` sends SIGTERM and can skip that finalizer. Validate the PID:
+by default). SIGINT and SIGTERM both save settings before exiting. Validate the PID:
 `kill 0` would signal the caller's process group. systemd relaunches the bot
 in about three seconds. Never use `pkill -f`
 (it can match its own command), or `sudo systemctl restart` from a session that

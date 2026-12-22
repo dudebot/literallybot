@@ -3,6 +3,8 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from core.jsonl import append_row
+
 DM_LOG_DIR = Path('logs/dms')
 
 
@@ -26,9 +28,7 @@ def row_from_message(message, human_user_id: int) -> Dict:
 
 
 def log_dm(user_id: int, row: Dict):
-    DM_LOG_DIR.mkdir(parents=True, exist_ok=True)
-    with open(_dm_file(user_id), 'a') as f:
-        f.write(json.dumps(row) + '\n')
+    append_row(_dm_file(user_id), row)
 
 
 def load_dms(user_id: int, limit: Optional[int] = None,
