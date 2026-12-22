@@ -1,4 +1,3 @@
-"""Bounded Discord image inputs. Cache normalized bytes, never signed URLs."""
 import asyncio
 import logging
 from collections import OrderedDict
@@ -12,7 +11,6 @@ MAX_IMAGE_BYTES = 8 * 1024 * 1024
 
 
 def message_images(message):
-    """Stable (identity, label, URL) order: attachments, embed image/thumbnail."""
     candidates = []
     for att in getattr(message, 'attachments', []):
         name = getattr(att, 'filename', '') or 'attachment'
@@ -37,11 +35,6 @@ def message_images(message):
 
 
 class ImageCache:
-    """LRU bounded by entries AND processed bytes; failures expire after 30s.
-
-    The semaphore covers fetch + Pillow work, and per-key tasks coalesce requests
-    from different channels. Pillow runs off the event loop.
-    """
     def __init__(self, count=64, max_bytes=64 * 1024 * 1024, failure_ttl=30, *, logger=None):
         self.logger = logger if logger is not None else logging.getLogger(__name__)
         self.entries = OrderedDict()
@@ -86,7 +79,6 @@ class ImageCache:
         async with self.semaphore:
             status, image = await fetch_image(url)
             if status in (403, 404) and urlparse(url).hostname == 'cdn.discordapp.com' and urlparse(url).query:
-                # One shared refresh per message per preparation, including failures.
                 if message.id not in refreshed:
                     refreshed[message.id] = asyncio.create_task(channel.fetch_message(message.id))
                 try:
@@ -103,7 +95,6 @@ class ImageCache:
 
 
 async def fetch_image(url, *, max_bytes=MAX_IMAGE_BYTES, timeout=15):
-    """No redirects to arbitrary origins; read the complete capped body."""
     import aiohttp
     if urlparse(url).scheme != 'https' or urlparse(url).hostname not in IMAGE_HOSTS:
         return 0, None
@@ -133,10 +124,6 @@ MAX_DECODE_SIDE = 12_000
 
 
 def normalize_image(data, *, max_side=MAX_IMAGE_SIDE):
-    """Decode with Pillow and re-encode as JPEG (or PNG when there is
-    transparency), downscaled to max_side. Animated GIFs use their first
-    frame. Returns {"data", "media_type"} or None for undecodable input,
-    so providers only ever receive complete jpeg/png payloads."""
     import io
     import warnings
     from PIL import Image
@@ -161,5 +148,3 @@ def normalize_image(data, *, max_side=MAX_IMAGE_SIDE):
                 return {"data": out.getvalue(), "media_type": "image/jpeg"}
     except Exception:
         return None
-
-

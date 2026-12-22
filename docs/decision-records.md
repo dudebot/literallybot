@@ -10,7 +10,7 @@ former paths. The 2026-10-21 entry records the current feature ownership policy.
 
 Issue #58 itself is the decision record for the sprint (there was no separate
 file until this one). Its lanes: core/llm extraction, ops registry, MCP ops
-server, in-bot agent loop, hygiene (pytest + CI).
+server, in-bot agent loop, hygiene.
 
 ### Amendment: pydantic-ai drift correction (2026-07-04)
 
@@ -29,8 +29,7 @@ API). Since then:
 - `chat_stream` was removed outright on main rather than kept fixed
   (`0e63bd0` — no live caller ever existed). Where a `chat_stream` exists
   (older lineages), it must resolve keys via `_resolve_api_key` exactly like
-  `chat()`; `tests/test_llm_keyless.py` locks that invariant by method name
-  so a resurrected streaming path is covered the day it exists.
+  `chat()`.
 - The deferred in-bot agent loop lane shipped (`c498ebf`/`54888e7`), gated
   behind `gpt_agentic_enabled` + `!setagentic`.
 - The MCP ops server is wired to the real registry with mention suppression
@@ -44,11 +43,6 @@ API). Since then:
   was consciously downgraded to a documented accepted risk for loopback
   self-use (`core/mcp_server.py`). Reopen it only if the server is ever
   exposed beyond localhost.
-- Sole unshipped lane from the epic body: pytest scaffolding + CI smoke
-  workflow. `tests/test_llm_keyless.py` is the first step of that lane; a CI
-  workflow is still owed. Epic body checkboxes should be updated (or the
-  epic closed against #59 plus a hygiene issue) — all five lanes have
-  merged.
 
 ### Amendment: AI-surface rework (2026-07-10)
 
@@ -74,8 +68,7 @@ conflict, this entry wins:
   survives in the schema but is no longer read; the old flat
   `@commands.cooldown` decorator (240s, display-only multiplier) is gone.
 - UsageTracker stays deleted (reaffirming `0e63bd0`'s YAGNI call). The
-  branch `fix/post-sprint-seams` wiring that revived it was NOT merged; only
-  its tracker-independent keyless tests were salvaged into `tests/`. Per-call
+  branch `fix/post-sprint-seams` wiring that revived it was NOT merged. Per-call
   cost visibility is the INFO-level `est_cost_usd` log line on agentic runs.
 
 ### Amendment: narrated-call backstop returns, redesigned (2026-07-21)
@@ -314,13 +307,12 @@ one mental model: **config edits bind at restart.**
   `remove_cog` still fires at shutdown teardown.
 - The op-identity fail-closed guards in `core/agent_loop.py` and
   `core/mcp_server.py` (aeea912, 9be22f9), including the mid-await TOCTOU
-  re-check, plus their regression tests. These are now **inert**: nothing in
+  re-check. These are now **inert**: nothing in
   production re-registers a name mid-run. They stay because they are ~20
-  tested lines and because they encode *why* name-based dispatch is sound —
+  lines and because they encode *why* name-based dispatch is sound —
   identity is re-checked, not assumed. If dynamism is ever reintroduced, the
   belt is already fastened.
-- `registry.unregister_owner` and the register/unregister/register cycle
-  tests, retargeted from "reload semantics" to registry machinery: a name
+- `registry.unregister_owner`: a name
   left reserved by teardown would fail the *next* boot's registration, far
   from its cause.
 
@@ -411,9 +403,7 @@ first read `team.owner_user_id`, which is the raw JSON key discord.py parses
 'owner_user_id')`), never an attribute on the object. The bug failed silently —
 the `Team.owner` fallback is a `utils.get` over `members` and returns None when
 the owner isn't in that list, so a team-owned app would have started with no
-superadmin and no error. The regression test builds a **real** `discord.team.Team`
-rather than a hand-made double, because a double would have cheerfully agreed
-with the wrong attribute name.
+superadmin and no error.
 
 **`.env` deprecated, not removed.** Still loaded when present so existing
 deployments keep working untouched; dropped from documented setup. `load_dotenv`
@@ -434,10 +424,7 @@ precisely the friction this issue removes.
   tmp+rename was created 0600 but chmod'd only after `json.dump`. O_CREAT's
   mode is ignored when the file already exists, so a `.tmp` left by a previous
   crash kept its old world-readable mode *while the new secret was written into
-  it*. Now `fchmod`'d on the open descriptor before any content is written. The
-  test samples the mode from inside `json.dump`; asserting the landed file's
-  mode cannot catch this, since the post-rename chmod fixes the end state
-  either way.
+  it*. Now `fchmod`'d on the open descriptor before any content is written.
 - **A crashed bot exited zero.** `bot.py`'s `except Exception` logged and fell
   through to a 0 exit (pre-existing on main). That is precisely the confusion
   this issue removes — a panel host shows a green "stopped normally" for a bot
@@ -489,17 +476,6 @@ savable). This superseded the per-guild `bot_tools_enabled` allowlist.
 The later `eab7105` deleted the redundant `agent_default` field.
 `default_gate()` is always `"off"`: a whitelist tick does not expose an op
 to a guild's members until a guild admin picks Admin or Everyone.
-
-## 2026-09-17: risk-based test suite
-
-*(Superseded by Only callable tools, no call-time tiers, confined host paths (2026-11-10): [testing.md](testing.md) now holds the qualitative policy only.)*
-
-The [test audit](testing.md) supersedes the earlier instructions to retain
-mid-run cog-replacement tests and the skipped chat_stream test. Those runtime
-features are absent. The guards remain in production code; the suite now
-protects current failure paths, with 51 collected cases instead of 1,408.
-New ops do not require a schema/metadata/mock-forwarding test bundle.
-
 
 ## Feature ownership and explicit recovery protection (2026-10-21)
 
@@ -591,7 +567,7 @@ and execute the call before reporting the result.
 
 This is a guidance change. It adds no reply-text matching, output validator,
 classifier, terminal schema or automatic replay. Verification uses disposable
-real-model replays with Discord writes replaced, plus the existing suite.
+real-model replays with Discord writes replaced.
 
 ## Only callable tools, no call-time tiers, confined host paths (2026-11-10)
 
@@ -635,6 +611,3 @@ provider returned plain text anyway and runs errored.
 
 **Startup.** A prompted token that Discord rejects exits 1 without saving and
 without re-prompting; a closed client cannot be run again.
-
-**Tests.** [testing.md](testing.md) holds the qualitative test policy and the
-run command; the suite-size history is removed.

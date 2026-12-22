@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize agent tool-usage telemetry (logs/agent_tools/*.jsonl).
-
-    venv/bin/python scripts/tool_usage.py [--days 7] [--guild ID] [--model NAME] [--dir PATH]
-
-Prints per-model requests (model round trips), tokens and cost per run,
-per-tool counts and failure rates, calls-per-run, an hour-of-day
-histogram, call transitions (START/END included, i.e. a first-order Markov
-view) and same-tool repeats within one run. Repeated chains and hot
-transitions are the candidates for a bundled tool or a prompt fix.
-"""
+"""Summarize agent tool-usage telemetry (logs/agent_tools/*.jsonl)."""
 import argparse
 import statistics
 import sys
@@ -17,7 +8,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from core.tool_telemetry import TOOL_LOG_DIR, iter_runs  # noqa: E402
+from core.tool_telemetry import TOOL_LOG_DIR, iter_runs
 
 BAR = 40
 
@@ -52,7 +43,6 @@ def main():
     print("outcomes: " + ", ".join(f"{k}={v}" for k, v in
                                    Counter(r.get('outcome') for r in runs).most_common()))
 
-    # Rows written before these counters existed are left out of the medians.
     print("\nper model                     runs  calls/run  requests/run  prompt_tok  cached%  completion_tok  cost_usd")
     by_model = defaultdict(list)
     for r in runs:

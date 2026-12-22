@@ -2,10 +2,10 @@
 
 A lookup chart for the `@...` declarations in LiterallyBot. Start with the
 custom helpers and command checks; the remaining tables cover command creation,
-events, tasks, UI, Python utilities, and tests.
+events, tasks, UI, and Python utilities.
 
 **Inventory scope:** every custom decorator API defined by this repository and
-every decorator form used in its Python source, including tests. Repeated uses and differently named instances of the same API share a row. The
+every decorator form used in its Python source. Repeated uses and differently named instances of the same API share a row. The
 underlying libraries offer additional decorators; their full API references are
 linked below. This is the repository's inventory, not an inventory of every
 installed dependency.
@@ -108,23 +108,6 @@ These are Python features, not additional bot command or permission systems.
 | `@classmethod` | Built-in | Receives `cls`; used by the reminder snooze view's factory. | [Reminder source](../cogs/reminders.py), [Python classmethod](https://docs.python.org/3.12/library/functions.html#classmethod) |
 | `@contextlib.contextmanager` | `import contextlib` | Builds a context manager from a generator. The embedded MCP server uses it to leave signal handling with the bot. | [MCP server](security.md#mcp-ops-server), [Python contextmanager](https://docs.python.org/3.12/library/contextlib.html#contextlib.contextmanager) |
 | `@lru_cache(maxsize=...)` | `from functools import lru_cache` | Memoizes a pure function; auto-response caches compiled regex triggers. | [Auto-response source](../cogs/auto_response.py), [Python lru_cache](https://docs.python.org/3.12/library/functools.html#functools.lru_cache) |
-
-## Test decorators
-
-These are used only by tests, not by running cogs. Import `pytest`; async test
-support comes from the `pytest-asyncio` development dependency.
-
-| Decorator | Purpose | Reference |
-|---|---|---|
-| `@pytest.fixture` / `@pytest.fixture(...)` | Supplies reusable setup and teardown, such as an isolated real `Config` store. | [Testing](cog-development.md#testing--restarting-tips), [pytest fixtures](https://docs.pytest.org/en/stable/how-to/fixtures.html) |
-| `@pytest_asyncio.fixture` | An async fixture under pytest-asyncio. | [Honeypot tests](../tests/test_honeypot.py) |
-| `@asynccontextmanager` | `from contextlib import asynccontextmanager`; an async context manager built inside a test helper. | [Frontend tests](../tests/test_ops_frontends.py) |
-| `@pytest.mark.parametrize(...)` | Runs the same test over multiple argument sets. | [Testing](cog-development.md#testing--restarting-tips), [pytest parametrization](https://docs.pytest.org/en/stable/how-to/parametrize.html) |
-| `@pytest.mark.asyncio` | Runs an async test under pytest-asyncio. | [Logging tests](../tests/test_error_logging.py), [pytest-asyncio marker](https://pytest-asyncio.readthedocs.io/en/stable/reference/markers/index.html) |
-| `@pytest.mark.skipif(condition, reason=...)` | Skips tests when a stated prerequisite is absent. | [Testing](cog-development.md#testing--restarting-tips), [pytest skipping](https://docs.pytest.org/en/stable/how-to/skipping.html) |
-
-Tests also use the runtime `@op(...)` decorator above; it is not a separate
-test API. Follow the [test policy](testing.md) when adding cases.
 
 ## Standard recipes
 

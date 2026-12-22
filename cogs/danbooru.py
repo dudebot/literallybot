@@ -1,17 +1,3 @@
-"""Danbooru image search.
-
-The rating policy lives in `search()` — the ONE service both the `!danbooru`
-command and the `search_danbooru` op call. In any channel that is not marked
-NSFW (and in DMs, which have no NSFW flag at all), user-supplied `rating:`
-tags are stripped and `rating:general` is forced. Keeping the policy inside the
-service is the point: a caller cannot obtain unrated results by forgetting to
-reimplement the check, because there is no path to the API that bypasses it.
-
-Ops: `search_danbooru` returns the post URL plus that post's tags, score,
-and favorite count; it does NOT post to Discord. The caller decides what
-to do with the result (issue #64 — a tool that needs `ctx.send` is not
-headless).
-"""
 import asyncio
 import os
 
@@ -21,31 +7,21 @@ from discord.ext import commands
 
 from core.ops import OpParam, OpScope, ParamKind, op
 
-# Danbooru's Cloudflare rejects the default python-requests User-Agent (and
-# spoofed browser UAs) with an HTML challenge page; an honest bot UA passes.
 REQUEST_HEADERS = {"User-Agent": "literallybot/1.0 (Discord bot)"}
 
 
 def _channel_is_nsfw(channel) -> bool:
-    """DMs and other channels with no NSFW concept count as NOT NSFW, so the
-    safe-rating policy applies to them."""
     is_nsfw = getattr(channel, "is_nsfw", None)
     return bool(is_nsfw()) if callable(is_nsfw) else False
 
 
 def apply_rating_policy(tags: list, channel) -> list:
-    """Force rating:general outside NSFW channels, stripping any user-supplied
-    rating: tag so it can't be overridden with e.g. rating:explicit."""
     if _channel_is_nsfw(channel):
         return list(tags)
     return [t for t in tags if not t.lower().startswith("rating:")] + ["rating:general"]
 
 
 def _serialize_search(result: dict) -> dict:
-    """Wire payload for `search_danbooru`. `status` always travels — the agent
-    guidance tells the model to branch on it, and 'no_results' with
-    `suggestions` is a useful outcome, not an error. post_id is a snowflake-ish
-    int id, so it goes out as a string for the same 2**53 JSON reason ids do."""
     payload = {"status": result.get("status"), "tags": result.get("tags") or []}
     if result.get("url"):
         payload["url"] = result["url"]
@@ -69,23 +45,7 @@ class Danbooru(commands.Cog):
         self.posted_danbooru = set()
         self.danbooru_base = "https://danbooru.donmai.us"
 
-    # --- service --------------------------------------------------------------
-
     async def search(self, tags: list, channel) -> dict:
-        """Find one not-yet-posted image for `tags`, subject to the rating
-        policy for `channel`.
-
-        Returns a result dict whose `status` is one of:
-        - "ok"          — `url` holds the post's file URL; `tags` is the
-                          post's `tag_string` split on spaces (not the query);
-                          `score` and `favs` are the post's net score and
-                          favorite count;
-        - "no_results"  — nothing new matched; `suggestions` may hold
-                          alternative tag spellings from the autocomplete API;
-        - "error"       — `message` explains the failure.
-
-        Never sends anything; the caller presents the outcome.
-        """
         tags = apply_rating_policy(list(tags), channel)
         config = self.bot.config
         api_key = config.get(None, "DANBOORU_API_KEY", scope="global") or os.getenv("DANBOORU_API_KEY")
@@ -94,7 +54,6 @@ class Danbooru(commands.Cog):
         params = {"tags": " ".join(tags), "limit": 100}
         auth = (login, api_key) if api_key and login else None
         try:
-            # requests is blocking; run it off the event loop
             response = await asyncio.to_thread(requests.get, url,
                                                params=params, auth=auth,
                                                headers=REQUEST_HEADERS, timeout=15)
@@ -107,8 +66,6 @@ class Danbooru(commands.Cog):
             return {"status": "error", "message": "Error fetching from Danbooru API.",
                     "tags": tags}
         for post in data:
-            # Query syntax can express alternatives; enforce the channel policy
-            # on returned posts as well. Missing ratings are not verified safe.
             if not _channel_is_nsfw(channel) and post.get("rating") != "g":
                 continue
             post_id = post.get("id")
@@ -125,8 +82,6 @@ class Danbooru(commands.Cog):
                 "suggestions": await self._suggest(tags[0]) if tags else []}
 
     async def _suggest(self, first_tag: str) -> list:
-        """Alternative spellings for a tag that returned nothing, from the
-        autocomplete endpoint (which answers in HTML, not JSON)."""
         autocomplete_url = f"{self.danbooru_base}/autocomplete"
         try:
             auto_resp = await asyncio.to_thread(requests.get, autocomplete_url,
@@ -139,8 +94,6 @@ class Danbooru(commands.Cog):
         except Exception:
             self.logger.exception("Danbooru autocomplete request failed")
             return []
-
-    # --- command --------------------------------------------------------------
 
     @commands.command(name="danbooru", aliases=["db"])
     async def danbooru(self, ctx, *tags):
@@ -157,11 +110,6 @@ class Danbooru(commands.Cog):
             await ctx.send(f"Did you mean `{', '.join(result['suggestions'])}`?")
         else:
             await ctx.send("No new image found.")
-
-    # --- op -------------------------------------------------------------------
-    #
-    # An op without a serializer sends the frontend nothing but {"ok": true}
-    # (Op.serialize_result), so every op that RETURNS data must declare one.
 
     @op(
         "search_danbooru",
@@ -191,8 +139,6 @@ class Danbooru(commands.Cog):
         group_label="Integrations",
     )
     async def op_search_danbooru(self, ctx, channel, tags: str) -> dict:
-        # In chat the reply (and so the URL) lands where the request was
-        # made, whatever channel the model named: a non-NSFW origin decides.
         origin = getattr(ctx, "channel", None)
         if origin is not None and not _channel_is_nsfw(origin):
             channel = origin

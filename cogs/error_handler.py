@@ -1,5 +1,3 @@
-"""Log settings panel; reporting itself lives in core.error_handler."""
-
 from copy import deepcopy
 
 import discord
@@ -82,7 +80,6 @@ class LogSettingsView(InvokerOnlyView, discord.ui.LayoutView):
         return is_superadmin(self.bot.config, self.invoker_id)
 
     def config(self, scope):
-        # Work on a copy; a rejected edit must never mutate the store in place.
         config = (self.bot.config.get_global("error_logging", {}) if scope == "global"
                   else self.bot.config.get(self.guild.id, "error_logging", {}))
         return deepcopy(config)
@@ -216,7 +213,7 @@ class LogSettingsView(InvokerOnlyView, discord.ui.LayoutView):
             if not await self.authorize(interaction, scope):
                 return
             if scope == "global" and route == "default_channel":
-                return  # Keep the global exception destination configured.
+                return
             current = self.config(scope)
             if route == "default_channel":
                 current.pop(route, None)

@@ -86,16 +86,13 @@ class Admin(commands.Cog):
             self.logger.warning(f"claimadmin attempted in DMs by {ctx.author} (ID: {ctx.author.id})")
             return
 
-        # Route membership tests through the shared core.permissions gate rather
-        # than a hand-rolled copy of the superadmin list lookup.
         author_is_superadmin = is_superadmin(self.bot.config, ctx.author.id)
         if ctx.author.bot or not (author_is_superadmin or ctx.author.guild_permissions.administrator or ctx.author == ctx.guild.owner):
             self.logger.warning(f"Unauthorized claimadmin attempt by {ctx.author} (ID: {ctx.author.id}) in guild {ctx.guild.id}")
             await ctx.send("You lack admin privileges on this server.")
             return
-        # use per-guild config for admins
         admins = self.bot.config.get(ctx, "admins", [])
-        if not author_is_superadmin and admins: # user is not a superadmin and there are already admins
+        if not author_is_superadmin and admins:
             await ctx.send("You already have access through Discord. To save a permanent grant, use `!addadmin @user`.")
             return
         if ctx.author.id in admins:
@@ -120,9 +117,6 @@ class Admin(commands.Cog):
             await ctx.send("Please specify a user to add as bot admin.")
             self.logger.warning(f"addadmin called without member by {ctx.author} (ID: {ctx.author.id})")
             return
-        # Authorization is fully handled by @commands.check(is_admin) on the
-        # decorator — the inline re-implementation this replaces was a second
-        # copy of the same gate that could drift.
         admins = self.bot.config.get(ctx, "admins", [])
         if member.id in admins:
             self.logger.info(f"{member} (ID: {member.id}) already admin in guild {ctx.guild.id}")
@@ -146,8 +140,6 @@ class Admin(commands.Cog):
             await ctx.send("Please specify a user to remove as bot admin.")
             self.logger.warning(f"removeadmin called without member by {ctx.author} (ID: {ctx.author.id})")
             return
-        # discord.User (not Member) so admins who already left the guild can
-        # still be removed by mention or id.
         admins = self.bot.config.get(ctx, "admins", [])
         if user.id not in admins:
             await ctx.send(f"{user} is not a bot admin.")

@@ -1,15 +1,12 @@
 #!/bin/bash
-# Systemd service installer. Default unit name is the repo directory.
 
 set -e
 
-# Color codes for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
-# Check if script is run with sudo/root
 if [ "$EUID" -ne 0 ]; then
     echo -e "${RED}Error: This script must be run with sudo${NC}"
     echo "Usage: sudo ./scripts/install_service.sh [service_name]"
@@ -17,14 +14,12 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
-# Detect current directory and user
 CURRENT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEFAULT_NAME="$(basename "$CURRENT_DIR")"
 SERVICE_NAME="${1:-$DEFAULT_NAME}"
 DESCRIPTION="${DEFAULT_NAME} Discord Bot"
 CURRENT_USER="${SUDO_USER:-$USER}"
 
-# Verify bot.py exists
 if [ ! -f "$CURRENT_DIR/bot.py" ]; then
     echo -e "${RED}Error: bot.py not found in $CURRENT_DIR${NC}"
     echo "This script resolves the repo root as its own parent directory, so it"
@@ -33,7 +28,6 @@ if [ ! -f "$CURRENT_DIR/bot.py" ]; then
     exit 1
 fi
 
-# Display configuration
 echo -e "${GREEN}=== Service Installation Configuration ===${NC}"
 echo "Service name:    $SERVICE_NAME"
 echo "Description:     $DESCRIPTION"
@@ -42,7 +36,6 @@ echo "Start command:   $CURRENT_DIR/start.sh"
 echo "Run as user:     $CURRENT_USER"
 echo ""
 
-# Ask for confirmation
 read -p "Install service with these settings? (y/N) " -n 1 -r
 echo
 if [[ ! $REPLY =~ ^[Yy]$ ]]; then
@@ -50,7 +43,6 @@ if [[ ! $REPLY =~ ^[Yy]$ ]]; then
     exit 0
 fi
 
-# Create systemd service file
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 
 echo -e "${YELLOW}Creating service file: $SERVICE_FILE${NC}"
@@ -76,11 +68,9 @@ EOF
 
 echo -e "${GREEN}Service file created successfully${NC}"
 
-# Reload systemd daemon
 echo -e "${YELLOW}Reloading systemd daemon...${NC}"
 systemctl daemon-reload
 
-# Enable service
 echo -e "${YELLOW}Enabling service...${NC}"
 systemctl enable "$SERVICE_NAME"
 
@@ -90,11 +80,9 @@ echo ""
 echo "Service '$SERVICE_NAME' has been installed and enabled."
 echo ""
 
-# Start the service
 echo -e "${YELLOW}Starting service...${NC}"
 systemctl start "$SERVICE_NAME"
 
-# Wait a moment and check status
 sleep 2
 if systemctl is-active --quiet "$SERVICE_NAME"; then
     echo -e "${GREEN}✓ Service started successfully!${NC}"

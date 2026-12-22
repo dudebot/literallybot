@@ -16,5 +16,4 @@ class Interrogative(commands.Cog):
             await  ctx.send("Yes")
 
 async def setup(bot):
-    """Every cog needs a setup function like this."""
     await bot.add_cog(Interrogative(bot))

@@ -1,17 +1,9 @@
-"""Location of each guild's media library: media/<guild_id>/.
-
-The media cog owns the library's contents; other features that read from it
-locate it here instead of importing that cog.
-"""
 from pathlib import Path
 
 MEDIA_ROOT = Path('media')
 
 
 def safe_media_directory(directory) -> Path:
-    """Absolute path of a directory inside the media root. Raises ValueError
-    if it is outside the root or any part of it, the root included, is a
-    symlink."""
     root = MEDIA_ROOT.absolute()
     directory = Path(directory).absolute()
     try:
@@ -31,14 +23,10 @@ def safe_media_directory(directory) -> Path:
 
 
 def guild_media_dir(guild_id) -> Path:
-    """Absolute path of the guild's library. Raises ValueError if unsafe."""
     return safe_media_directory(MEDIA_ROOT / str(int(guild_id)))
 
 
 def guild_media_files(guild_id) -> list[Path]:
-    """Regular, non-hidden, non-symlink files in the guild's library, sorted
-    by name; [] when the library is absent (a guild that never added media
-    has an empty library, not an error)."""
     try:
         entries = list(guild_media_dir(guild_id).iterdir())
     except (OSError, ValueError):

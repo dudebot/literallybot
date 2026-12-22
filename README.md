@@ -279,7 +279,7 @@ class MyFeature(commands.Cog):
 
     @commands.command(hidden=True)
     @commands.guild_only()
-    @commands.check(is_admin)          # bot admins only; is_superadmin for the operator
+    @commands.check(is_admin)
     async def setgreeting(self, ctx, *, text: str):
         self.bot.config.set(ctx, "greeting", text)
         await ctx.send("Saved.")
@@ -303,7 +303,7 @@ commands, admin panels and giving the AI a new tool with `@op`.
 - [Security](docs/security.md): access levels, the agent path, MCP
 - [Error handling and logging](docs/error-handling.md), [event logging](docs/event-logging.md)
 - [AI history and prompt caching](docs/ai-caching.md)
-- [Honeypot](docs/honeypot.md), [test policy](docs/testing.md), [decision records](docs/decision-records.md)
+- [Honeypot](docs/honeypot.md), [decision records](docs/decision-records.md)
 - `AGENTS.md`: working rules for coding agents and contributors
 
 ## Running it as a service

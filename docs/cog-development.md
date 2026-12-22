@@ -11,7 +11,6 @@ slash twin, one superadmin command, per-server config, and one op that shares
 the command's service method.
 
 ```python
-"""Greeter: posts a per-server greeting. A template for new cogs."""
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -30,8 +29,6 @@ class Greeter(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    # --- services: plain objects in, plain data out, no replies -----------
-
     def _greeting_for(self, guild_id: int) -> str:
         default = self.bot.config.get_global("greeter_default", FALLBACK_GREETING)
         return self.bot.config.get(guild_id, "greeter_message", default)
@@ -48,15 +45,11 @@ class Greeter(commands.Cog):
         message = await channel.send(text)
         return {"status": "sent", "message_id": str(message.id)}
 
-    # --- everyone ----------------------------------------------------------
-
     @commands.command(name="greet")
     @commands.guild_only()
     async def greet(self, ctx):
         """Greet yourself with this server's greeting."""
         await self._greet(ctx.channel, ctx.author)
-
-    # --- bot admins: hidden prefix command + guild-only slash twin ---------
 
     @commands.command(name="setgreeting", hidden=True)
     @commands.guild_only()
@@ -83,8 +76,6 @@ class Greeter(commands.Cog):
             return
         await interaction.response.send_message(f"Greeting set: {saved}", ephemeral=True)
 
-    # --- superadmin (bot operator) -----------------------------------------
-
     @commands.command(name="greeterdefault", hidden=True)
     @commands.check(is_superadmin)
     async def greeterdefault(self, ctx, *, text: str = None):
@@ -95,8 +86,6 @@ class Greeter(commands.Cog):
             return
         self.bot.config.set_global("greeter_default", text)
         await ctx.send(f"Default greeting set: {text}")
-
-    # --- op: the same service, callable by the chat agent and MCP ----------
 
     @op("greet_member",
         "Post this server's greeting for a member in a channel. "
@@ -161,18 +150,14 @@ disabled modules for operator listings. Stable bare IDs survive folder moves;
 The optional `error_handler` cog owns `/logsettings`; mandatory error handling
 is wired independently by `bot.py` through `core/error_handler.py`.
 
-### Enforced ownership boundaries
+### Ownership boundaries
 
-`tests/test_architecture.py` parses runtime Python with the standard-library AST.
-It rejects core-to-cog and cog-to-cog imports, including aliases and relative
-imports. Cog classes, Discord command/listener/task declarations, and behavioral
-`@op` adapters must live in `cogs/`; behavioral ops must decorate Cog methods.
+`core/` never imports a cog, and a cog never imports another cog. Cog classes,
+Discord command/listener/task declarations, and behavioral `@op` adapters must live in `cogs/`; behavioral ops must decorate Cog methods.
 Use a shared `core/` service when two features need the same behavior.
 
 This does not ban Discord SDK imports in shared message or panel helpers, raw
-`registry.op` API primitives, or composition-root event wiring in `bot.py`. The
-checks cover static imports and declarations; runtime lookups and dynamically
-constructed imports still need code review.
+`registry.op` API primitives, or composition-root event wiring in `bot.py`.
 
 ## Command Development
 
@@ -292,11 +277,6 @@ So the logic goes in a third place both can call:
 ```python
 class SetRole(commands.Cog):
 
-    # --- services ---------------------------------------------------------
-    # Headless logic shared by the slash commands and the cog ops. These take
-    # plain Discord objects, return plain data, and never touch an Interaction
-    # or send anything — the caller presents the outcome.
-
     async def _add_toggle(self, guild, channel, message_id: int, emoji: str,
                           role, replace_existing: bool = False) -> dict:
         ...
@@ -358,9 +338,6 @@ from core.ops import OpParam, OpScope, ParamKind, op
 
 
 def _serialize_toggle(result: dict) -> dict:
-    """Adapt the result for the frontend. Snowflakes go out as STRINGS:
-    ids exceed 2**53 and would round in JSON transit, reporting the wrong
-    message or role."""
     payload = {"status": result["status"], "emoji": result["emoji"],
                "message_id": str(result["message_id"]),
                "role_id": str(result["role_id"])}
@@ -413,9 +390,7 @@ The op impl is a thin adapter: validate, coerce, delegate to the service.
 > **`serialize` and `agent_guidance` are a pair.** Guidance that tells the
 > model to branch on a field (`"'exists' means nothing was written"`) is
 > unfollowable unless the serializer actually ships that field. If you write
-> one, review the other. When a consequential regression warrants a test,
-> assert the frontend result through `op.result_payload(...)`. Do not create
-> a payload test for every op; follow the [test retention rules](testing.md).
+> one, review the other.
 
 #### The fields
 
@@ -672,16 +647,13 @@ methods, not decorators. Keep slash panels ephemeral and store the panel message
 when needed for edits and timeout cleanup. Components V2 panels set
 `expiry_text = None` because their message has no separate content field.
 
-## Testing & Restarting Tips
-
-Follow the [test policy](testing.md). A new cog or op does not need its own
-schema, metadata, forwarding, and payload test bundle.
+## Restarting Tips
 
 - **The cog set is fixed at boot (#86)** — there is no hot-reload. To pick up a
   code change, restart the bot: `!restart` in Discord (or the `!cogs` panel's
   Restart button — same exit path), or restart the service from the shell,
   which is also where deployment `git pull`s happen.
-- Run `venv/bin/python -m pytest tests/` before restarting; a cog that fails to import is reported
+- A cog that fails to import is reported
   to Discord at startup but simply won't be there.
 - Let unexpected failures reach the central error handler. Catch only when
   recovering or adding context; explicitly report handled failures through

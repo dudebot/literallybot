@@ -1,4 +1,3 @@
-"""Membership and activity producers using the shared event delivery service."""
 from discord.ext import commands
 
 from core.event_logging import registry, report

@@ -1,35 +1,3 @@
-"""Config-driven auto-responses: canned replies (and optional auto-delete)
-for message patterns — the meme graph and a lightweight keyword automod in
-one table.
-
-Guild config key `auto_responses` — list of entries:
-
-    {"triggers": ["ping"],            # aliases, case-insensitive, CSV in UI
-     "responses": ["pong"],           # one picked uniformly at random
-     "match": "full",                 # full | contains | regex
-     "auto_delete": false}            # true = delete the triggering message
-
-"regex" uses a fixed RE2 syntax: words, word boundaries, character classes,
-groups, alternatives and repetition. Lookarounds and backreferences are
-rejected when saving. Matching uses the same bounded compiler, including
-for directly edited config; unsupported patterns never execute.
-RE2 word boundaries and word classes are ASCII-only, so a whole-word
-pattern for `café` never matches: the accented edge letter counts as a boundary.
-
-Absent/empty key = inert in that guild (default OFF everywhere; manage with
-!autoresponse). First matching entry wins, in config
-order. Capped at 25 entries per guild — the panel dropdown's hard limit.
-
-Loop safety: ALL bot-authored messages are ignored (message.author.bot),
-not just our own — two bots both running this cog once replied to each
-other's replies forever (the cope->seethe incident, 2026-08-07).
-
-Ops: `list_autoresponses`, `add_autoresponse` and `edit_autoresponse` are
-cog-provided behavioral primitives (see docs/cog-development.md). They call
-the same services (`_list_entries` / `_add_entry` / `_remove_entry`) the
-panel does — the panel holds presentation only, so an agent and an admin
-clicking buttons write the identical `auto_responses` shape.
-"""
 from discord.ext import commands
 
 import discord
@@ -43,7 +11,7 @@ from core.ops import OpParam, OpScope, ParamKind, op
 from core.panels import InvokerOnlyView, panel_slash_pin
 from core.permissions import is_admin
 
-MAX_ENTRIES = 25  # Discord select-menu option cap
+MAX_ENTRIES = 25
 MAX_REGEX_LENGTH = 200
 MAX_REGEX_TRIGGERS = 25
 REGEX_HELP = (r"Use words, \bword\b, [classes], groups, | and repetition; "
@@ -55,18 +23,15 @@ MATCH_REGEX = "regex"
 
 
 def _response_texts(responses):
-    """Return configured, nonempty response strings."""
     return [text for text in responses or [] if isinstance(text, str) and text.strip()]
 
 
 def entry_match_mode(entry):
-    """Return the configured match mode; absent mode means full-message match."""
     return entry.get("match", MATCH_FULL)
 
 
 @lru_cache(maxsize=256)
 def _compile_pattern(pattern):
-    """One static syntax and resource policy for saves and message handling."""
     if len(pattern) > MAX_REGEX_LENGTH:
         return None, f"Patterns are limited to {MAX_REGEX_LENGTH} characters."
     options = re2.Options()
@@ -83,15 +48,6 @@ def _compile_pattern(pattern):
 
 
 def find_response(entries, content):
-    """(entry, response) for the first entry matching `content`, else None.
-
-    full   — the whole (case-folded, stripped) message equals a trigger
-    contains — a trigger appears anywhere in it
-    regex  — a trigger is a case-insensitive pattern searched against it
-
-    Pure function of (config entries, message text) so the rules stay
-    unit-testable. A malformed regex is skipped rather than raised: a bad
-    pattern in one guild's config must not break message handling."""
     text = content.strip().lower()
     for entry in entries:
         triggers = [str(t) for t in entry.get("triggers", [])]
@@ -115,32 +71,21 @@ def find_response(entries, content):
 
 
 def normalize_triggers(triggers, mode):
-    """Trim and (outside regex mode) case-fold trigger strings.
-
-    Regex triggers keep their case: matching is case-insensitive at search
-    time, but lowercasing here would mangle patterns like `\\bT\\b` or
-    `[A-Z]`. Shared by the panel modal and the add_autoresponse op so both
-    write identically-shaped entries."""
     return [t.strip() if mode == MATCH_REGEX else t.strip().lower()
             for t in triggers if str(t).strip()]
 
 
 def invalid_patterns(triggers):
-    """Present static regex validation failures to the operator."""
     return [f"`{pattern}` ({reason})" for pattern in triggers
             if (reason := _compile_pattern(pattern)[1]) is not None]
 
 
 def _serialize_entry_list(result: dict) -> dict:
-    """Expose ordered entries with positional indexes and the table count."""
     entries = list(result.get("entries") or [])
     return {"entries": entries, "count": len(entries)}
 
 
 def _serialize_entry_change(result: dict) -> dict:
-    """Wire payload for `add_autoresponse` / `edit_autoresponse`. `status`
-    travels because the agent guidance branches on it, and `count` lets a
-    caller see how close the guild is to the 25-entry cap."""
     entry = result.get("entry") or {}
     return {
         "status": result.get("status"),
@@ -168,15 +113,7 @@ class AutoResponse(commands.Cog):
         self.logger.info(
             f"auto_responses updated in guild {guild_id}: {len(entries)} entries")
 
-    # --- services ---------------------------------------------------------
-    #
-    # Headless logic shared by the panel and the cog ops. Plain values in,
-    # plain data out; they never touch an Interaction or send anything —
-    # the caller presents the outcome.
-
     def _list_entries(self, guild_id):
-        """Every configured entry, in config order (first match wins, so the
-        order IS the precedence the caller needs to see)."""
         return [
             {
                 "index": i,
@@ -189,8 +126,6 @@ class AutoResponse(commands.Cog):
         ]
 
     def _build_entry(self, triggers, responses, match, auto_delete):
-        """Validate and normalize one entry. Raises ValueError with a
-        caller-presentable message; returns the dict to store."""
         mode = str(match or MATCH_FULL).lower()
         if mode not in (MATCH_FULL, MATCH_CONTAINS, MATCH_REGEX):
             raise ValueError(
@@ -214,10 +149,6 @@ class AutoResponse(commands.Cog):
 
     def _add_entry(self, guild_id, triggers, responses, match=MATCH_FULL,
                    auto_delete=False, index=None):
-        """Append a new entry, or overwrite the one at `index`.
-
-        Returns {"status": "added"|"updated", "index": int, "entry": {...},
-        "count": int}. Raises ValueError on invalid input or a full table."""
         entry = self._build_entry(triggers, responses, match, auto_delete)
         entries = self._entries(guild_id)
         if index is None:
@@ -236,9 +167,6 @@ class AutoResponse(commands.Cog):
                 "count": len(entries)}
 
     def _remove_entry(self, guild_id, index):
-        """Drop the entry at `index`. Returns
-        {"status": "removed", "index": int, "entry": {...}, "count": int}.
-        Raises ValueError when there is nothing at that index."""
         entries = self._entries(guild_id)
         if not 0 <= index < len(entries):
             raise ValueError(f"No entry at index {index}.")
@@ -249,8 +177,6 @@ class AutoResponse(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message):
-        # ANY bot author, not just self — the guard that makes a two-bot
-        # reply loop impossible. Do not weaken to `== self.bot.user`.
         if message.author.bot:
             return
         if message.guild is None:
@@ -271,20 +197,12 @@ class AutoResponse(commands.Cog):
                     f"in guild {message.guild.id}: {e}")
         await message.channel.send(response)
 
-    # ---- admin UI -------------------------------------------------------
-
     @app_commands.command(name="autoresponse",
                           description="Open the auto-response panel")
     @app_commands.guild_only()
     @panel_slash_pin()
     @app_commands.check(is_admin)
     async def autoresponse_slash(self, interaction: discord.Interaction):
-        """Ephemeral twin of `!autoresponse` (#76).
-
-        Authorization is `@app_commands.check(is_admin)`. The picker pin is
-        Manage Messages so ordinary members do not see the command; a bot
-        admin who is not a moderator in this guild still has
-        `!autoresponse`."""
         view = AutoResponseView(self, interaction.user, interaction.guild)
         await interaction.response.send_message(
             embed=view.render_embed(), view=view, ephemeral=True)
@@ -294,16 +212,9 @@ class AutoResponse(commands.Cog):
     @commands.guild_only()
     @commands.check(is_admin)
     async def autoresponse_prefix(self, ctx):
-        """Open the auto-response panel. Posts PUBLICLY — use
-        /autoresponse for a private one (#76)."""
+        """Open the auto-response panel."""
         view = AutoResponseView(self, ctx.author, ctx.guild)
         view.message = await ctx.send(embed=view.render_embed(), view=view)
-
-    # --- ops --------------------------------------------------------------
-    #
-    # Registered against the live cog instance by LiterallyBot.add_cog and
-    # dropped on unload. They call the same services the panel does; neither
-    # takes an Interaction.
 
     @op(
         "list_autoresponses",
@@ -399,8 +310,6 @@ class AutoResponse(commands.Cog):
 
 
 class _EntryModal(discord.ui.Modal):
-    """Add a new entry, or edit the one selected in the panel."""
-
     _MATCH_FULL = MATCH_FULL
     _MATCH_CONTAINS = MATCH_CONTAINS
     _MATCH_REGEX = MATCH_REGEX
@@ -465,9 +374,6 @@ class _EntryModal(discord.ui.Modal):
         mode = (self.match.values[0] if self.match.values else self._MATCH_FULL)
         auto_delete = (self.action.values[0] if self.action.values
                        else self._ACT_REPLY) == self._ACT_DELETE
-        # Validation, normalization and the cap check all live in the service
-        # the ops call, so the panel and an agent cannot drift apart on what
-        # a valid entry is.
         try:
             result = self._panel.cog._add_entry(
                 self._panel.guild.id,
@@ -508,8 +414,6 @@ class _EntrySelect(discord.ui.Select):
 
 
 class AutoResponseView(InvokerOnlyView, discord.ui.View):
-    """Single-invoker panel: entry select + Add/Edit/Remove."""
-
     panel_command = "!autoresponse"
 
     def __init__(self, cog: AutoResponse, user, guild):
@@ -624,5 +528,4 @@ class AutoResponseView(InvokerOnlyView, discord.ui.View):
 
 
 async def setup(bot):
-    """Every cog needs a setup function like this."""
     await bot.add_cog(AutoResponse(bot))

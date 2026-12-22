@@ -1,28 +1,3 @@
-"""Reaction-role toggles: react to a configured message to get/drop a role.
-
-Config schema (guild scope):
-- `emoji_role_toggles` — flat list of quadruplets, one per toggle:
-  [{"channel_id": int|None, "message_id": int, "emoji": str, "role_id": int}]
-  "emoji" is the canonical string form (unicode char, or "<:name:id>" for
-  custom). channel_id None only occurs on entries migrated from the legacy
-  {message_id: {emoji_key: role_id}} dict shape — /role sync resolves them.
-  The flat shape is deliberate: every entry is independently fetchable and
-  enumerable, so agents can manage toggles by editing the guild JSON and
-  running /role sync (or a bot restart) to reconcile reactions.
-
-Auth: the /role group requires `core.permissions.is_admin`; the raw reaction
-listeners act only on mappings admins configured.
-
-`whitelist_roles` is a legacy guild-config key from the removed command/panel
-claiming path — stored data is left in place, nothing reads it.
-
-Ops: `add_emoji_role_toggle` and `sync_emoji_role_toggles` are cog-provided
-ops (see `core/ops.py`). Both the slash command and the op call the SAME
-service methods (`_add_toggle` / `_sync_guild`) — the ops never touch an
-Interaction, and the handlers hold no logic the op can't reach. That is the
-rule from issue #64: an op that needs `ctx.send` is not headless, so the
-service returns a plain result and each caller decides how to present it.
-"""
 import asyncio
 import time
 
@@ -35,8 +10,8 @@ from core.ops import OpParam, OpScope, ParamKind, op
 from core.permissions import is_admin
 
 TOGGLES_KEY = "emoji_role_toggles"
-_PREVIEW_TTL = 300  # seconds a message-content preview stays cached for autocomplete
-_AUTOCOMPLETE_BUDGET = 2.0  # seconds; past this, fall back to bare message ids
+_PREVIEW_TTL = 300
+_AUTOCOMPLETE_BUDGET = 2.0
 
 
 def _parse_emoji(raw: str) -> discord.PartialEmoji:
@@ -51,10 +26,6 @@ def _emoji_matches(stored: str, other: discord.PartialEmoji) -> bool:
 
 
 def _serialize_toggle(result: dict) -> dict:
-    """Wire payload for `add_emoji_role_toggle`. `status` is the whole point:
-    'exists' means NOTHING was written, and without it in the payload the op's
-    agent_guidance is unfollowable. Ids travel as strings for the 2**53 reason
-    (see core/ops.py)."""
     payload = {"status": result["status"], "emoji": result["emoji"],
                "message_id": str(result["message_id"]),
                "role_id": str(result["role_id"])}
@@ -66,14 +37,10 @@ def _serialize_toggle(result: dict) -> dict:
 
 
 def _serialize_sync(result: dict) -> dict:
-    """Wire payload for `sync_emoji_role_toggles`. The per-entry report IS the
-    op's product, so it passes through whole; the impl already stringifies ids."""
     return {"count": result["count"], "entries": list(result["entries"])}
 
 
 class _ConfirmEditView(discord.ui.View):
-    """Are-you-sure gate when /role add targets an emoji that already has a role."""
-
     def __init__(self, on_confirm):
         super().__init__(timeout=60)
         self._on_confirm = on_confirm
@@ -95,7 +62,7 @@ class SetRole(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.logger = bot.logger
-        self._preview_cache = {}  # (channel_id, message_id) -> (label, monotonic_ts)
+        self._preview_cache = {}
 
     async def cog_load(self):
         self.startup_sync.start()
@@ -103,17 +70,12 @@ class SetRole(commands.Cog):
     def cog_unload(self):
         self.startup_sync.cancel()
 
-    # --- storage --------------------------------------------------------------
-
     def _entries(self, guild_id: int) -> list:
-        """Return the flat entry list, migrating the legacy dict shape in place."""
         stored = self.bot.config.get(guild_id, TOGGLES_KEY, [])
         if isinstance(stored, dict):
             migrated = []
             for msg_key, mapping in stored.items():
                 for emoji_key, role_id in mapping.items():
-                    # Legacy custom-emoji keys are the bare id; the real name is
-                    # unknown until /role sync resolves it against the guild.
                     emoji = f"<:_legacy:{emoji_key}>" if emoji_key.isdigit() else emoji_key
                     migrated.append({
                         "channel_id": None,
@@ -129,17 +91,8 @@ class SetRole(commands.Cog):
     def _save(self, guild_id: int, entries: list):
         self.bot.config.set(guild_id, TOGGLES_KEY, entries)
 
-    # --- services -------------------------------------------------------------
-    #
-    # Headless logic shared by the slash commands and the cog ops. These take
-    # plain Discord objects, return plain data, and never touch an Interaction
-    # or send anything — the caller presents the outcome.
-
     async def _ensure_guild_emoji(self, guild: discord.Guild,
                                   partial_emoji: discord.PartialEmoji):
-        """A custom emoji the guild doesn't own can't be reacted with, so copy
-        it in. Returns the usable emoji; raises RuntimeError with a
-        caller-presentable message on failure."""
         if not partial_emoji.id or guild.get_emoji(partial_emoji.id):
             return partial_emoji
         try:
@@ -158,14 +111,6 @@ class SetRole(commands.Cog):
     async def _add_toggle(self, guild: discord.Guild, channel, message_id: int,
                           emoji: str, role: discord.Role,
                           replace_existing: bool = False) -> dict:
-        """Create (or retarget) one emoji role toggle.
-
-        Returns a status dict: `status` is "created", "updated", "unchanged",
-        or "exists" — the last meaning a different role is already bound to
-        that emoji and `replace_existing` was not set, so nothing was written.
-        Raises RuntimeError with a presentable message when the emoji can't be
-        copied in or the reaction can't be placed.
-        """
         partial_emoji = await self._ensure_guild_emoji(guild, _parse_emoji(emoji))
         emoji_str = str(partial_emoji)
         entries = self._entries(guild.id)
@@ -189,7 +134,6 @@ class SetRole(commands.Cog):
                     "message_id": message_id, "role_id": role.id,
                     "old_role_id": old_role_id, "channel_id": channel.id}
 
-        # Pre-populate the reaction on the target message.
         try:
             target_message = await channel.fetch_message(message_id)
             await target_message.add_reaction(partial_emoji)
@@ -226,8 +170,6 @@ class SetRole(commands.Cog):
                 self.logger.warning("Removed role toggle but reaction cleanup failed: %s", exc)
         return result
 
-    # --- /role command group --------------------------------------------------
-
     role = app_commands.Group(
         name="role",
         description="Manage reaction-role toggles",
@@ -240,7 +182,6 @@ class SetRole(commands.Cog):
         channel = getattr(interaction.namespace, "channel", None)
         channel_id = channel.id if channel else interaction.channel_id
         entries = self._entries(interaction.guild_id)
-        # Snowflakes are chronological, so ascending id = post order in channel.
         message_ids = sorted({e["message_id"] for e in entries
                               if e["channel_id"] in (channel_id, None)})
 
@@ -304,8 +245,6 @@ class SetRole(commands.Cog):
     )
     async def role_add(self, interaction: discord.Interaction, message: str, emoji: str,
                        target_role: discord.Role, channel: discord.TextChannel = None):
-        # Ack immediately: emoji download/creation and message fetch below are
-        # network round-trips that can blow past Discord's 3-second window.
         await interaction.response.defer(ephemeral=True)
         if not is_admin(interaction):
             await interaction.followup.send("You do not have permission to use this command.", ephemeral=True)
@@ -342,17 +281,7 @@ class SetRole(commands.Cog):
                 f"{emoji_str} on that message already toggles @{old_name}.", ephemeral=True)
             return
 
-        # status == "exists": a different role is bound. Confirm before retargeting.
         async def apply_edit(button_interaction: discord.Interaction):
-            # Re-runs the service rather than committing the entries list read
-            # before the prompt, so a concurrent /role delete or retarget is
-            # not clobbered by stale state. The flip side is that the outcome
-            # may no longer be the edit the user was shown, so REPORT the
-            # status actually returned instead of asserting "Updated". Pass
-            # `emoji_str` (the guild-local emoji this guild owns) rather than
-            # the raw `emoji` argument: re-parsing the original foreign id
-            # would make _ensure_guild_emoji upload a second copy and burn
-            # another emoji slot.
             try:
                 confirmed = await self._add_toggle(
                     guild, target_channel, message_id, emoji_str, target_role,
@@ -365,12 +294,11 @@ class SetRole(commands.Cog):
                 content = (f"Updated: {emoji_str} now toggles "
                            f"@{target_role.name} (was @{old_name}).")
             elif confirmed["status"] == "created":
-                # The old mapping was removed while the prompt sat open.
                 content = (f"That mapping was removed while you were deciding, "
                            f"so it was recreated: {emoji_str} on "
                            f"{target_channel.mention}/{message_id} now toggles "
                            f"@{target_role.name}.")
-            else:  # "unchanged" — someone else already retargeted it here.
+            else:
                 content = (f"Already up to date: {emoji_str} toggles "
                            f"@{target_role.name}.")
             await button_interaction.response.edit_message(content=content, view=None)
@@ -431,18 +359,11 @@ class SetRole(commands.Cog):
     role_add.autocomplete("emoji")(_emoji_choices)
     role_delete.autocomplete("emoji")(_emoji_choices)
 
-    # --- reconciliation -------------------------------------------------------
-
     async def _sync_guild(self, guild: discord.Guild) -> list:
-        """Ensure the bot's reaction exists for every entry; normalize migrated
-        entries (fill channel_id, recover custom-emoji names). Returns
-        (entry, status) pairs. Never deletes entries — broken ones are reported
-        so a human (or agent) decides."""
         entries = self._entries(guild.id)
         results = []
         changed = False
         for entry in entries:
-            # Recover the real name for legacy custom-emoji entries.
             pe = _parse_emoji(entry["emoji"])
             if pe.id:
                 guild_emoji = guild.get_emoji(pe.id)
@@ -467,7 +388,6 @@ class SetRole(commands.Cog):
                     results.append((entry, "channel gone"))
                     continue
             else:
-                # Legacy entry without a channel: locate the message once.
                 for candidate in guild.text_channels:
                     try:
                         message = await candidate.fetch_message(entry["message_id"])
@@ -496,12 +416,6 @@ class SetRole(commands.Cog):
         if changed:
             self._save(guild.id, entries)
         return results
-
-    # --- ops ------------------------------------------------------------------
-    #
-    # Registered against the live cog instance by LiterallyBot.add_cog, and
-    # dropped again on unload. They call the same services the slash commands
-    # do; neither takes an Interaction.
 
     @op(
         "add_emoji_role_toggle",
@@ -611,9 +525,6 @@ class SetRole(commands.Cog):
 
     @tasks.loop(count=1)
     async def startup_sync(self):
-        """Reconcile every guild once on load, i.e. once per boot (the cog set
-        is fixed at boot, #86). To apply hand-edits to the stored JSON without
-        a restart, use `/role sync` — it runs the same reconciliation."""
         for guild in self.bot.guilds:
             if not self._entries(guild.id):
                 continue
@@ -630,10 +541,7 @@ class SetRole(commands.Cog):
     async def before_startup_sync(self):
         await self.bot.wait_until_ready()
 
-    # --- reaction listeners ---------------------------------------------------
-
     async def _process_reaction_toggle(self, payload, add: bool):
-        # Never react to the bot's own pre-populating reactions.
         if self.bot.user and payload.user_id == self.bot.user.id:
             return
         if not payload.guild_id:
@@ -670,5 +578,4 @@ class SetRole(commands.Cog):
 
 
 async def setup(bot):
-    """Every cog needs a setup function like this."""
     await bot.add_cog(SetRole(bot))

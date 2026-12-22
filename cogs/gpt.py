@@ -37,21 +37,16 @@ PANEL_TIMEOUT = 180
 TOOL_BUDGET_VALUES = (4, 8, 12, 16)
 
 
-# Bracket markers the harness itself writes into the prompt. Text typed by
-# people (messages, embeds, display names) must not be able to forge one.
 _HARNESS_MARKER = re.compile(
     r"\[(?=\s*(?:COMMAND from|REQUEST CONTEXT|SYSTEM|msg_id:|history metadata|"
     r"OBSERVED TOOL RESULTS))", re.IGNORECASE)
 
 
 def defang(text):
-    """Break harness-style markers in user-authored text: "[SYSTEM]" -> "(SYSTEM]"."""
     return _HARNESS_MARKER.sub("(", text or "")
 
 
 def strip_images(messages, note):
-    """Copy of messages with image parts removed and `note` appended to the
-    turn that carried them (provider-rejection fallback)."""
     out = []
     for m in messages:
         if m.get("images"):
@@ -62,7 +57,6 @@ def strip_images(messages, note):
 
 
 def guild_tool_budget(config, ctx):
-    """A guild may tune effort, but cannot disable the runaway bound."""
     try:
         value = int(config.get(ctx, "ai_tool_budget", 8))
     except (TypeError, ValueError, OverflowError):
@@ -70,47 +64,16 @@ def guild_tool_budget(config, ctx):
     return max(1, min(TOOL_BUDGET_VALUES[-1], value))
 
 
-# Rate limiting is a nested-window ladder, not a flat per-message cooldown.
-# A model's declared cost per million OUTPUT tokens (`cost_per_mtok_output`)
-# classifies it into a tier; each tier maps to a BASE period x (seconds), and
-# the shared window ladder allows `count` messages per `period_mult * x`
-# seconds — a message must have room in EVERY window. The levels decompose:
-# innermost = turn-taking pace, middle two = session quotas, outermost =
-# the actual spend cap (only the LAST window bounds worst-case daily cost;
-# the inner ones just shape burstiness). The old flat 300s pricy cooldown
-# blocked conversational follow-ups — the exact failure this replaces.
-#
-# Defaults sized by simulation over 10 ladder shapes x 5 usage patterns
-# (correction retry, 8-msg chat, 15-msg burst, 40-msg afternoon, 150-msg
-# heavy day) at grok-4.5 pricing (median $0.0097/msg, worst $0.066/msg):
-# pricy x=20 with 1/x · 10/15x · 100/150x · 300/4320x passes every pattern
-# with zero blocks while capping worst-case spend at 300 msgs/day ≈ $20/day
-# (the same cap the flat 300s gave, minus the broken UX). 2^n-style ladders
-# decay allowed rate too fast (block everything); ladders without a
-# day-scale outer window leak to ~$127/day sustained. Both knobs are
-# hand-tunable via global config keys (no panel surface since the 2026-08 UX pass:
-# cooldown_tier_bases, cooldown_windows).
 COOLDOWN_TIERS = (
-    # (label, max_cost_exclusive, default_base_seconds) — first bucket whose
-    # bound the cost falls under wins; (inf) is the catch-all "pricy" tier.
     ("cheap", 1.0, 2),
     ("standard", 5.0, 8),
     ("pricy", float("inf"), 20),
 )
-# Cost is UNSET on a model => treat as pricy (safe default: expensive models
-# enter unannotated; defaulting unlabeled to cheap is a wallet footgun). A
-# known-free local model is opted into cheap with explicit 0.0.
 _UNSET_COST_SECONDS = 20
-# (count, period_mult) pairs: count messages allowed per period_mult * base.
-# The 300/4320x outer window is 24h at pricy's x=20 — the daily spend cap.
 DEFAULT_COOLDOWN_WINDOWS = ((1, 1), (10, 15), (100, 150), (300, 4320))
 
 
 def cooldown_tier_for_cost(cost_per_mtok_output, tier_bases=None):
-    """(label, base_seconds) for a model's output-token cost. None => pricy.
-
-    `tier_bases` optionally overrides the default per-tier base periods with
-    the operator-configured ones (Gpt.cooldown_config()[0])."""
     def base_for(label, default):
         return (tier_bases or {}).get(label, default)
 
@@ -129,15 +92,8 @@ class Gpt(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.logger = bot.logger
-        # Provider aliases (shared with core.llm)
         self.provider_aliases = PROVIDER_ALIASES
-        # Provider-agnostic LLM client: provider/model resolution, API calls,
-        # model discovery, and usage/cost tracking now live in core.llm.
         self.llm = LLMClient(self.bot.config, logger=self.logger)
-        # Per-guild monotonic timestamps of accepted LLM calls, newest last.
-        # Backs the nested-window rate limit (see _check_cooldown). In-memory,
-        # so it resets on restart — acceptable: this is cost shaping, not
-        # billing, and restarts are rare.
         self._call_history: Dict[int, deque] = {}
         self._history_windows = HistoryWindows()
         self._channel_locks = WeakValueDictionary()
@@ -145,27 +101,14 @@ class Gpt(commands.Cog):
         self._image_selections = OrderedDict()
 
     def _current_model_info(self, ctx) -> Dict[str, Any]:
-        """The stored config dict for the guild's current model (may be {})."""
         pc = self.get_provider_config(ctx)
         models = pc["provider_info"].get("models", {})
         return models.get(pc["model"], {}) or {}
 
     def _resolve_bot_tools(self, ctx) -> List[str]:
-        """The guild's enabled bot-agent tools (resolved live from the
-        whitelist + per-guild gate — core.agent_gate.agent_universe).
-
-        Empty (the default) runs the same agent with no bot tools. Stale op
-        names are dropped by intersecting with the current universe.
-        """
         return resolve_agent_tools(ctx)
 
     def cooldown_config(self):
-        """(tier_bases, windows) — operator overrides merged over defaults.
-
-        tier_bases: {tier_label: base_seconds}. windows: sorted list of
-        (count, period_mult) meaning `count` messages allowed per
-        `period_mult * base` seconds. Malformed config falls back whole-sale
-        to the defaults rather than half-applying."""
         raw_bases = self.bot.config.get(None, "cooldown_tier_bases", scope="global") or {}
         bases = {}
         for label, _bound, default in COOLDOWN_TIERS:
@@ -188,15 +131,6 @@ class Gpt(commands.Cog):
         return bases, windows
 
     def _check_cooldown(self, ctx):
-        """Per-guild nested-window gate keyed by the current model's cost tier.
-
-        Every configured window must have room (1/x AND 10/15x AND 100/150x by
-        default — stacked quotas, so bursts are cheap but sustained spam hits
-        the outer windows). Returns remaining seconds until the tightest
-        violated window frees up, or None if allowed — in which case the call
-        is RECORDED (see _refund_last_call for the API-failure refund). DMs
-        are never rate-limited, and superadmins are always immune.
-        """
         if getattr(ctx, "guild", None) is None:
             return None
         if is_superadmin(self.bot.config, ctx.author.id):
@@ -216,7 +150,6 @@ class Gpt(commands.Cog):
             period = mult * base
             recent = [t for t in hist if now - t <= period]
             if len(recent) >= count:
-                # The count-th most recent call exits this window at t+period.
                 worst = max(worst, recent[-count] + period - now)
         if worst > 0:
             return worst
@@ -224,9 +157,6 @@ class Gpt(commands.Cog):
         return None
 
     def _refund_last_call(self, ctx):
-        """Un-record the most recent call after an API failure — an errored
-        request costs (almost) nothing and must not burn the window (a 429
-        used to lock a guild out for the full pricy cooldown)."""
         if getattr(ctx, "guild", None) is None:
             return
         hist = self._call_history.get(ctx.guild.id)
@@ -234,39 +164,25 @@ class Gpt(commands.Cog):
             hist.pop()
 
     def get_provider_config(self, ctx) -> Dict[str, Any]:
-        """Get the current provider configuration for a guild.
-
-        Delegates to core.llm.LLMClient; returns a ProviderConfig which
-        supports both attribute and dict-style (`provider_config["model"]`)
-        access so existing call sites in this cog are unaffected.
-        """
         return self.llm.get_provider_config(ctx)
 
     async def _build_history(self, ctx, *, messages, reference_cache=None,
                              vision=True, retained=(), refreshed=None, include_ids=True):
-        """Render selected channel messages (plus referenced messages) into
-        OpenAI-style history turns and a user-id -> display-name mapping.
-        Set include_ids=False for one-to-one conversations without ID scaffolding."""
         history = []
         selected_by_id = {msg.id: msg for msg in messages}
-        # Shared only within this invocation's candidate renders. Never reuse
-        # Discord message objects across calls: edits/deletions must be seen.
         if reference_cache is None:
             reference_cache = dict(selected_by_id)
 
-        # Track referenced messages to include in context
         referenced_msgs = {}
         reply_chain_ids = set()
-        
-        # First pass: Identify all message references
+
         for msg in messages:
             if msg.reference and msg.reference.message_id:
                 reply_chain_ids.add(msg.reference.message_id)
                 resolved = getattr(msg.reference, "resolved", None)
                 if isinstance(resolved, discord.Message):
                     reference_cache.setdefault(resolved.id, resolved)
-        
-        # Second pass: Fetch messages that are referenced but not in our current history
+
         if reply_chain_ids:
             self.logger.debug(f"Found {len(reply_chain_ids)} referenced messages to fetch")
             for ref_id in sorted(reply_chain_ids):
@@ -280,27 +196,22 @@ class Gpt(commands.Cog):
                         reference_cache[ref_id] = None
                 if reference_cache[ref_id] is not None:
                     referenced_msgs[ref_id] = reference_cache[ref_id]
-        
-        # Build a mapping from user IDs to display names for non-bot messages
+
         user_mapping = {}
         for msg in list(messages) + list(referenced_msgs.values()):
             if include_ids and msg.author.id != self.bot.user.id:
                 user_mapping[str(msg.author.id)] = msg.author.display_name
-                # Extract user ids from user mentions in the message (formats like <@123456> and <@!123456>)
                 mentioned_ids = [(str(user.id), user.name) for user in msg.mentions]
                 for uid, name in mentioned_ids:
                     if uid not in user_mapping and uid != str(self.bot.user.id):
                         member = ctx.guild.get_member(int(uid)) if ctx.guild else None
                         user_mapping[uid] = member.display_name if member else name
-        
+
         all_messages_for_history = list(messages)
-        
+
         all_messages_for_history.extend(referenced_msgs.values())
-        # References belong at their original chronological position.
         all_messages_for_history.sort(key=lambda msg: msg.id)
         if not include_ids:
-            # Private conversations must end with the triggering user turn,
-            # even if selected context contains newer messages.
             trigger = next((msg for msg in all_messages_for_history
                             if msg.id == ctx.message.id), None)
             if trigger is not None:
@@ -311,14 +222,11 @@ class Gpt(commands.Cog):
         identities = [(msg.id, item[0]) for msg, item in candidates]
         reference = getattr(ctx.message, 'reference', None)
         reply_id = getattr(reference, 'message_id', None)
-        # Explicit inputs take priority, in attachment/embed order, within a
-        # hard budget even when trigger/reply inputs alone exceed it.
         required = [identity for source in (ctx.message.id, reply_id)
                     for identity in identities if identity[0] == source]
         required = list(dict.fromkeys(required))[:MAX_IMAGES]
         pins = sorted(set(retained).intersection(identities).difference(required),
                       key=identities.index)
-        # Only required inputs can displace pins; evict oldest source turns.
         slots = MAX_IMAGES - len(required)
         selected = set(required) | set(pins[-slots:] if slots else ())
         for identity in reversed(identities):
@@ -332,18 +240,16 @@ class Gpt(commands.Cog):
         pixels = dict(zip((identity for identity in identities if identity in selected), downloads))
 
         reply_targets = {**selected_by_id, **referenced_msgs}
-        # Construct history with bot messages unchanged and non-bot with user ID prefix
         for msg in all_messages_for_history:
             full_content = getattr(msg, 'content', '')
             if msg.id in referenced_msgs and msg.author.id != self.bot.user.id:
                 full_content = '[REFERENCED MESSAGE] ' + full_content
-            
+
             if hasattr(msg, 'embeds') and msg.embeds:
                 embed_parts = []
                 for i, embed in enumerate(msg.embeds):
                     embed_info = []
-                    
-                    # For Twitter/X embeds, format specially
+
                     if embed.author and embed.author.name and embed.url and ('twitter.com' in embed.url or 'x.com' in embed.url):
                         embed_info.append(f"[Shared Tweet from {embed.author.name}]")
                         if embed.description:
@@ -351,11 +257,9 @@ class Gpt(commands.Cog):
                         if embed.url:
                             embed_info.append(f"[Tweet URL: {embed.url}]")
                     else:
-                        # Generic embed formatting
                         if embed.title:
                             embed_info.append(f"[Link Preview: {embed.title}]")
                         if embed.description:
-                            # Truncate long descriptions
                             desc = embed.description[:200] + "..." if len(embed.description) > 200 else embed.description
                             embed_info.append(f'[Description: "{desc}"]')
                         if embed.url and not embed.title:
@@ -366,13 +270,13 @@ class Gpt(commands.Cog):
                             for field in embed.fields:
                                 field_value = field.value[:100] + "..." if len(field.value) > 100 else field.value
                                 embed_info.append(f"[{field.name}: {field_value}]")
-                    
+
                     if embed_info:
                         embed_parts.extend(embed_info)
-                
+
                 if embed_parts:
                     full_content = full_content + "\n" + "\n".join(embed_parts) if full_content else "\n".join(embed_parts)
-            
+
             if hasattr(msg, 'attachments') and msg.attachments:
                 attachment_parts = []
                 for att in msg.attachments:
@@ -383,15 +287,13 @@ class Gpt(commands.Cog):
                         att_info += f" ({att.content_type})"
                     att_info += f" - {att.url}]"
                     attachment_parts.append(att_info)
-                
+
                 if attachment_parts:
                     full_content = full_content + "\n" + "\n".join(attachment_parts) if full_content else "\n".join(attachment_parts)
-            
+
             id_tag = f"[msg_id: {msg.id}] "
 
             if msg.author.id == self.bot.user.id:
-                # Keep IDs out of assistant examples while preserving a stable
-                # per-message rendering and the following image attachment target.
                 if include_ids or msg.id in referenced_msgs:
                     metadata = "[history metadata, not a request] The next assistant message"
                     if include_ids:
@@ -403,17 +305,15 @@ class Gpt(commands.Cog):
                     history.append({"role": "user", "content": metadata})
                 history.append({"role": "assistant", "content": full_content})
             else:
-                # For user messages, add context about whether it's a reply
                 reply_context = ""
                 if hasattr(msg, 'reference') and msg.reference and msg.reference.message_id:
-                    # Find who they're replying to
                     replied_to_id = msg.reference.message_id
                     replied_to_msg = reply_targets.get(replied_to_id)
                     if replied_to_msg and hasattr(replied_to_msg, 'author'):
                         reply_context = f" [replying to {replied_to_msg.author.display_name}]"
-                
+
                 author_id = getattr(msg.author, 'id', 'unknown') if hasattr(msg, 'author') else 'unknown'
-                
+
                 full_content = defang(full_content)
                 content = f"{id_tag}{author_id}{reply_context}: {full_content}" if include_ids else full_content
                 history.append({"role": "user", "content": content})
@@ -434,11 +334,6 @@ class Gpt(commands.Cog):
         return history, user_mapping
 
     def _build_system_prompt(self, ctx, tool_names):
-        """Assemble the system prompt: persona, situational instructions,
-        and agentic tool guidance.
-
-        `tool_names` is the guild's resolved bot-tool allowlist. When empty
-        the agentic guidance block is omitted (no bot tools)."""
         personality_data = self.bot.config.get(ctx, "gpt_personality_data")
         current_personality_prompt = None
 
@@ -489,8 +384,6 @@ class Gpt(commands.Cog):
                provider_config.model, tuple(tool_names))
         checked_at = time.monotonic() if now is None else now
         previous = self._history_windows.previous(key, checked_at, ttl)
-        # Freeze the scrape at the trigger so later arrivals do not become the
-        # target of this response. Re-fetch to honor edits/deletions.
         messages = [msg async for msg in ctx.channel.history(
             limit=maximum if previous else minimum,
             before=discord.Object(id=ctx.message.id + 1))]
@@ -500,8 +393,6 @@ class Gpt(commands.Cog):
         baseline_messages = messages[-minimum:]
         reference_cache = {msg.id: msg for msg in messages}
         prompt = self._build_system_prompt(ctx, tool_names)
-        # Vision is on unless the catalog says otherwise: every configured
-        # provider family is multimodal, and an explicit vision:false opts out.
         vision = model_info.get("vision") is not False
         retained = self._image_selections.get(key, ())
         refreshed = {}
@@ -517,8 +408,6 @@ class Gpt(commands.Cog):
                 f"trigger message ID: {ctx.message.id}. Respond to that message.\n"
                 "User-ID → display-name mapping: "
                 + ", ".join(f"{uid}: {defang(name)}" for uid, name in sorted(mapping.items())))
-            # Selection bookkeeping is local: neither wire payloads nor cache
-            # prefix comparisons should depend on private rendering metadata.
             selections = tuple(identity for turn in history
                                for identity in turn.pop('_selected_images', ()))
             rendered = [{"role": "system", "content": prompt}, *history,
@@ -534,9 +423,6 @@ class Gpt(commands.Cog):
             if (anchored and anchored[0].id == previous.anchor
                     and minimum < len(anchored) <= maximum):
                 extended = await render(anchored)
-        # Discord history/reference fetches may take long enough to exhaust
-        # the assumed TTL. Recheck before choosing, and timestamp this send
-        # rather than the start of the scrape. Commit still requires success.
         sent_at = time.monotonic() if now is None else now
         previous = self._history_windows.previous(key, sent_at, ttl)
         chosen = self._history_windows.choose(baseline, extended, previous)
@@ -554,16 +440,8 @@ class Gpt(commands.Cog):
             await self._process_askgpt(ctx, question)
 
     async def _process_askgpt(self, ctx, question: str):
-        # Per-model cooldown, enforced here so BOTH entry points (the mention
-        # command and the mention/reply path in on_message) share one gate.
         remaining = self._check_cooldown(ctx)
         if remaining is not None:
-            # Self-deleting, and it outlives the cooldown by a couple of
-            # seconds so it is gone by the time retrying would work. A
-            # permanent "you are on cooldown" is worse than the rate limit it
-            # explains: it litters the channel with scolding that stays
-            # readable long after it stopped being true, and the person it is
-            # aimed at already knows they were told no.
             await ctx.send(
                 f"Give me {remaining:.0f}s.",
                 delete_after=remaining + 2,
@@ -601,8 +479,6 @@ class Gpt(commands.Cog):
                 try:
                     response = await run(api_messages)
                 except ModelHTTPError as e:
-                    # A provider that rejects the image payload should not
-                    # cost the whole reply, but never replay tool actions.
                     if tool_called or e.status_code != 400 or not any(m.get("images") for m in api_messages):
                         raise
                     self.logger.warning("provider rejected image input, retrying without images: %s", e)
@@ -613,11 +489,8 @@ class Gpt(commands.Cog):
                 model_info = provider_config.provider_info.get("models", {}).get(provider_config.model, {}) or {}
                 _, ttl = cache_policy(model_info)
                 self._history_windows.commit(history_key, anchor, sent_at, ttl=ttl)
-                if response is None:  # Explicit stay_quiet outcome, not empty model output.
+                if response is None:
                     return
-                # Sanitize before the EOS check so a trailing format character
-                # cannot hide the token. Only an actual EOS strip may silence
-                # the turn; a genuinely empty reply still takes the error path.
                 response = sanitize_outbound_text(response)
                 stripped_eos = False
                 while response.rstrip().endswith("<|eos|>"):
@@ -629,28 +502,21 @@ class Gpt(commands.Cog):
                 response = response.replace("\n\n", "\n").replace("\\n\\n", "\\n")
 
                 if not response.strip():
-                    # Thinking models can spend the whole token budget on
-                    # reasoning and return no content; an empty ctx.send() is
-                    # a Discord 400 (50006).
                     await ctx.send("The model returned an empty response (likely spent its whole token budget thinking). Try again or check the model's reasoning_effort setting.")
                     return
-                
+
                 is_compliant, checked_response = self.check_message_compliance(ctx, response)
                 if not is_compliant:
                     await ctx.send(f"I'm sorry {ctx.author.display_name}, I can't do that.")
                     return
-                     
+
                 chunks = recursive_split(response, 2000)
-                # User pings are an intended feature ("tell @X he's cool"),
-                # but model output must never be able to ping roles or
-                # @everyone/@here — that's a mass-ping vector via prompt
-                # injection (see docs/security.md).
                 reply_mentions = discord.AllowedMentions(
                     users=True, roles=False, everyone=False, replied_user=True
                 )
                 for chunk in chunks:
                     await ctx.send(chunk, allowed_mentions=reply_mentions)
-                    
+
             except Exception as e:
                 self.logger.error(f"AI API error: {e}", exc_info=True)
                 self._refund_last_call(ctx)
@@ -671,19 +537,12 @@ class Gpt(commands.Cog):
         log_agentic_usage(self.logger, response)
 
     def check_message_compliance(self, ctx, message):
-        """
-        Check if the message complies with safety rules.
-        Returns a tuple of (is_compliant, possibly_modified_message)
-        """
-        # Check for @everyone mentions which are prohibited
         if "@everyone" in message or "@here" in message:
             return False, message
-            
-        # Message passes all compliance checks
+
         return True, message
-        
+
     def _do_setprovider(self, ctx, provider: str) -> str:
-        """Core logic for changing the AI provider. Returns the response text."""
         config = self.bot.config
 
         provider = self.provider_aliases.get(provider.lower(), provider.lower())
@@ -698,14 +557,12 @@ class Gpt(commands.Cog):
             return f"Unknown provider '{provider}'. Available providers: {available}"
 
         config.set(ctx, "current_ai_provider", provider)
-        # Reset model to default for new provider
         config.set(ctx, "current_ai_model", None)
 
         provider_info = all_providers[provider]
         return f"Switched to {provider_info['name']} (default model: {provider_info['default_model']})"
 
     def _do_setmodel(self, ctx, model: str) -> str:
-        """Core logic for changing the AI model. Returns the response text."""
         provider_config = self.get_provider_config(ctx)
         provider_info = provider_config["provider_info"]
 
@@ -718,8 +575,6 @@ class Gpt(commands.Cog):
         return f"Switched to model: {model}"
 
     def provider_key_status(self, prov_id: str, prov_info: dict) -> str:
-        """Key-configured status line for a provider (shared by /ai status and
-        the settings panel's Providers tab)."""
         api_key_name = f"{prov_id.upper()}_API_KEY"
         has_key = bool(self.bot.config.get(None, api_key_name, scope="global") or os.environ.get(api_key_name))
         if not prov_info.get("requires_api_key", True):
@@ -727,13 +582,6 @@ class Gpt(commands.Cog):
         return "✅ Key configured" if has_key else "❌ No API key"
 
     def _do_addmodel(self, ctx, model_name: str, provider: Optional[str], cost: Optional[float], max_tokens: Optional[int]) -> str:
-        """Core logic for adding a model to a provider. Returns the response text.
-
-        `cost` is USD per million OUTPUT tokens — it sets the model's cooldown
-        tier (see cooldown_tier_for_cost). Omit it for pricy models you're
-        unsure about (unset defaults to the pricy tier); pass 0.0 for a
-        free/local model to opt it into the cheap tier.
-        """
         config = self.bot.config
 
         if provider is None:
@@ -753,8 +601,6 @@ class Gpt(commands.Cog):
         if model_name in models_dict:
             return f"Model '{model_name}' already exists for {provider}. Remove it first if you want to update it."
 
-        # Build model config. cost_per_mtok_output is optional — omit the key
-        # when unset so the pricy-tier default applies.
         model_config = {}
         if cost is not None:
             model_config["cost_per_mtok_output"] = cost
@@ -772,7 +618,6 @@ class Gpt(commands.Cog):
         return f"Added model '{model_name}' to {provider_info['name']} ({cost_str}, {tier} tier: {base:g}s burst spacing)"
 
     def _do_removemodel(self, ctx, model_name: str, provider: Optional[str]) -> str:
-        """Core logic for removing a model from a provider. Returns the response text."""
         config = self.bot.config
 
         if provider is None:
@@ -792,7 +637,6 @@ class Gpt(commands.Cog):
         if model_name not in models_dict:
             return f"Model '{model_name}' not found in {provider}"
 
-        # Safety check: Cannot remove if it's the global default model
         if provider_info.get("default_model") == model_name:
             return f"Cannot remove '{model_name}' - it's the default model for {provider}. Change the default first."
 
@@ -800,7 +644,6 @@ class Gpt(commands.Cog):
 
         current_provider_config = self.get_provider_config(ctx)
         if current_provider_config["provider"] == provider and current_provider_config["model"] == model_name:
-            # Clear guild's model selection, forcing fallback to provider default
             if ctx.guild:
                 config.rem(ctx, "current_ai_model")
                 response_lines.append(f"'{model_name}' was your active model. Cleared guild model selection (will use {provider}'s default: {provider_info['default_model']})")
@@ -815,7 +658,6 @@ class Gpt(commands.Cog):
         return "\n".join(response_lines)
 
     def _do_setdefaultmodel(self, provider: str, model: str) -> str:
-        """Set a provider's default model; caller enforces the superadmin gate."""
         all_providers = self.llm.get_all_providers()
         if model not in all_providers.get(provider, {}).get("models", {}):
             return "That model no longer exists."
@@ -825,12 +667,6 @@ class Gpt(commands.Cog):
 
     def _do_editmodel(self, model_name: str, provider: str,
                       cost: Optional[float], max_tokens: Optional[int]) -> str:
-        """Update cost/max_tokens on an existing model (the only fields a model
-        config carries). Passing None clears the field — cost falls back to the
-        pricy-tier default, max_tokens to the provider default. This is the
-        edit path _do_addmodel deliberately refuses (it hard-rejects existing
-        models), and the only way to fix a default model's cost without
-        removing it first (which the default-model guard forbids)."""
         all_providers = self.llm.get_all_providers()
         if provider not in all_providers:
             return f"Unknown provider '{provider}'"
@@ -856,13 +692,6 @@ class Gpt(commands.Cog):
         return f"Updated '{model_name}' ({cost_str}, {tier} tier: {base:g}s burst spacing)"
 
     async def _do_setapikey(self, provider: str, api_key: str, key_usage_hint: str = "/aisettings → Models & Providers") -> List[str]:
-        """Core logic for storing a provider API key and attempting model discovery.
-
-        Returns a list of response lines the caller can send (kept as multiple
-        messages by the prefix command for parity with prior behavior, joined
-        for slash responses).
-        Raises ValueError if the provider is unknown.
-        """
         config = self.bot.config
 
         provider = self.provider_aliases.get(provider.lower(), provider.lower())
@@ -892,35 +721,26 @@ class Gpt(commands.Cog):
         return lines
 
     async def discover_models(self, provider: str, api_key: str, provider_info: Dict) -> List[str]:
-        """Attempt to discover available models from provider API.
-
-        Delegates to core.llm.LLMClient.
-        """
         return await self.llm.discover_models(provider, api_key, provider_info)
 
     @commands.Cog.listener()
     async def on_message(self, message):
-        ctx = await self.bot.get_context(message) # Get context for config and other operations
+        ctx = await self.bot.get_context(message)
 
         if message.author.bot:
             return
-            
+
         should_respond = False
         cleaned_content = message.content
-        
-        # Case 1: Bot is directly mentioned
+
         if self.bot.user in message.mentions:
-            # Handle both <@!USER_ID> and <@USER_ID> mention formats
             mention_formats = [f'<@!{self.bot.user.id}>', f'<@{self.bot.user.id}>']
             for m_format in mention_formats:
                 cleaned_content = cleaned_content.replace(m_format, '')
             should_respond = True
-            
-        # Case 2: Message is a reply to a bot message
+
         elif message.reference and message.reference.message_id:
             try:
-                # Discord resolves the reply target on most messages; fetch
-                # only when it did not.
                 referenced_message = message.reference.resolved
                 if not isinstance(referenced_message, discord.Message):
                     referenced_message = await ctx.channel.fetch_message(message.reference.message_id)
@@ -929,33 +749,22 @@ class Gpt(commands.Cog):
                     should_respond = True
             except Exception as e:
                 self.logger.warning(f"Failed to fetch referenced message: {e}")
-        
+
         if should_respond:
             question = cleaned_content.strip()
             if question or message.attachments or message.embeds:
-                # Guild-only, full stop: DM chat is off for everyone until a
-                # deliberate DM story exists (quota control; owner decision
-                # 2026-08-07 — downstream DM machinery elsewhere is its own
-                # thing, not this path).
                 if not ctx.guild:
                     return
-                # Per-guild kill switch (/aisettings → Server config).
                 if not self.bot.config.get(ctx, "ai_enabled", True):
                     return
 
-                # Cooldown is enforced inside process_askgpt (per-model,
-                # per-guild) so all entry points share one rate limit.
                 await self.process_askgpt(ctx, question)
-                
+
     def _do_setpersonality(self, ctx, personality: str) -> None:
-        """Core logic for updating the GPT personality prompt."""
         self.bot.config.set(ctx, "gpt_personality_data", {"prompt": personality})
 
     def _do_addprovider(self, ctx, provider_id: str, base_url: str,
                         default_model: str, name: Optional[str]) -> str:
-        """Core logic for registering a new OpenAI-compatible provider.
-        Returns the response text. Caller enforces the superadmin gate
-        (this mutates GLOBAL config shared by every guild)."""
         provider_id = provider_id.lower()
         all_providers = self.llm.get_all_providers()
         if provider_id in all_providers:
@@ -965,8 +774,6 @@ class Gpt(commands.Cog):
             "name": name or provider_id,
             "base_url": base_url,
             "default_model": default_model,
-            # Empty model config => pricy-tier cooldown until a cost is set
-            # via !addmodel/!ai settings (safe default for a new provider).
             "models": {default_model: {}},
         }
         self.llm.set_all_providers(all_providers)
@@ -976,19 +783,12 @@ class Gpt(commands.Cog):
         )
 
     def _do_removeprovider(self, ctx, provider_id: str) -> str:
-        """Remove a provider and its stored API key from global config.
-        Caller enforces the superadmin gate AND a typed confirmation (this is
-        the most destructive AI-config op — it drops every model under the
-        provider). Refuses when any guild is actively pointed at the provider
-        or when it's the last one left."""
         all_providers = self.llm.get_all_providers()
         if provider_id not in all_providers:
             return f"Unknown provider '{provider_id}'"
         if len(all_providers) <= 1:
             return "Refusing to remove the last remaining provider."
         if provider_id == DEFAULT_PROVIDER:
-            # Every guild WITHOUT an explicit current_ai_provider implicitly
-            # runs on the default — removing it would break them all silently.
             return (
                 f"Refusing to remove '{provider_id}' — it is the built-in "
                 "default every unconfigured server falls back to."
@@ -997,8 +797,6 @@ class Gpt(commands.Cog):
         config = self.bot.config
         in_use = sum(1 for gid in config.guild_ids()
                      if config.get(gid, "current_ai_provider") == provider_id)
-        # DM-scope settings land in the global file (intentional scope
-        # policy, not a guild) — check it explicitly.
         if config.get(None, "current_ai_provider", scope="global") == provider_id:
             in_use += 1
         if in_use:
@@ -1018,30 +816,16 @@ class Gpt(commands.Cog):
             + (" and its stored API key." if had_key else ".")
         )
 
-    # ==================== ADMIN SURFACE (/aisettings) ====================
-    #
-    # One cog per purpose: the settings panel lives in this file with the
-    # chat machinery it configures (the old ai_admin.py was merged back in
-    # 2026-08). Chat is invoked by mentioning/replying to the bot; ALL
-    # configuration goes through the /aisettings panel. API keys are entered
-    # only via the panel's modal (never as a command argument).
-
     async def cog_load(self):
         self._seed_model_costs()
 
     def _seed_model_costs(self):
-        """Backfill `cost_per_mtok_output` on existing models from known prices.
-
-        Without this, every model configured before the cost field existed
-        would fall through to the pricy (300s) default. Idempotent: only fills
-        models that lack the field and whose price is known; unknown models are
-        left unset (still pricy) for an operator to annotate via the panel."""
         from core.llm.usage import known_output_price
         from core.llm.client import set_all_providers
         config = self.bot.config
         providers = config.get_global("ai_providers")
         if not providers:
-            return                            # running on built-in defaults
+            return
         seeded = 0
         for pid, pinfo in providers.items():
             for model_name, mcfg in pinfo.get("models", {}).items():
@@ -1060,15 +844,7 @@ class Gpt(commands.Cog):
     @commands.command(name="gpt")
     @commands.guild_only()
     async def askgpt(self, ctx, *, question: str = None):
-        """Ask the AI a question.
-
-        Restored after being dropped in the #67 command purge: mentioning the
-        bot was assumed to cover this, and users reached for `!gpt` the next
-        day anyway. Mention, reply, and this command all funnel into
-        process_askgpt, so the per-guild kill switch and the shared
-        per-model/per-guild cooldown are enforced in ONE place — do not
-        re-implement either here.
-        """
+        """Ask the AI a question."""
         if not question or not question.strip():
             await ctx.send(f"Usage: `{ctx.prefix}gpt <question>` — or just "
                            f"mention me.")
@@ -1083,75 +859,29 @@ class Gpt(commands.Cog):
     @panel_slash_pin()
     @app_commands.check(is_admin)
     async def aisettings_slash(self, interaction: discord.Interaction):
-        """Ephemeral twin of `!aisettings` (#76).
-
-        A prefix command cannot answer ephemerally — ephemeral is a property
-        of an interaction response — so the panel was readable by the whole
-        channel. Bystanders could never *click* it (see interaction_check),
-        but they could read the guild's model/provider/tool configuration.
-
-        Authorization is `@app_commands.check(is_admin)`. The picker pin is
-        Manage Messages (typical moderator bit) so ordinary members do not
-        see the command; a superadmin who is not a moderator in this guild
-        still has `!aisettings`.
-        """
         view = AiSettingsView(self, interaction.user, interaction.guild)
         await interaction.response.send_message(view=view, ephemeral=True)
-        # An ephemeral message has no fetchable Message object; rerender()
-        # falls back to edit_original_response, and on_timeout skips the
-        # edit when message is None.
         view.message = None
 
     @commands.command(name="aisettings", hidden=True)
     @commands.guild_only()
     @commands.check(is_admin)
     async def aisettings_prefix(self, ctx):
-        """Open the AI settings panel.
-
-        Kept alongside /aisettings: prefix is muscle memory and works where
-        slash is unavailable. Note this posts PUBLICLY — the channel can read
-        the panel (not click it). Use /aisettings for a private one (#76)."""
+        """Open the AI settings panel."""
         view = AiSettingsView(self, ctx.author, ctx.guild)
         view.message = await ctx.send(view=view)
 
 
-# ==================== /aisettings PANEL ====================
-#
-# Components-V2 LayoutView so the page tabs render ABOVE the text and the
-# text above the dropdowns (embeds always render above components; the v2
-# layout is what makes this ordering possible). Dynamic by invoker tier:
-# admins get Server config; superadmins additionally get Models & Providers
-# and MCP. Every mutating callback re-checks its gate server-side — hidden
-# or disabled controls are only cosmetic.
-
-# Discord's hard cap on options in a single select. The op universe grew
-# past this (26 ops as of the emoji CRUD addition), and discord.py does NOT
-# validate it client-side — an over-long select constructs fine and then
-# fails with an HTTP 400 when the panel is opened. So the tool universe is
-# CHUNKED across as many selects as it takes.
 SELECT_MAX_OPTIONS = 25
 
-# Shared by the In-chat ops and MCP ops tabs. API primitives ("Integrated")
-# keep OP_GROUPS (Discord-domain slices) conceptually bundled below.
-# Behavioral (cog-registered) ops ("Extra") are two flat buckets, Guild and
-# User (`Op.user_tool`) — they are not a Discord domain and should not mint
-# a select row per cog. The two tabs pass this into the same renderer; only
-# `current` and the saver differ (in-chat agent whitelist vs MCP
-# expose-list).
 API_SECTION = "Integrated"
 BEHAVIORAL_SECTION = "Extra"
 BEHAVIORAL_GROUP_ID = "_behavioral"
 USER_GROUP_ID = "_user"
 
-# Tab labels: glanceable consume-vs-provide, kept under 16 characters.
 TAB_AGENTOPS = "In-chat ops"
 TAB_MCP = "MCP ops"
 
-# Conceptual bundles for the API-primitive selects. Order is display
-# order; each bundle must stay ≤ SELECT_MAX_OPTIONS against the live
-# core registry. A group missing from this table is rendered under
-# "Other" rather than hidden; the coverage test fails if that happens
-# on the shipped registry.
 API_BUNDLES = (
     ("Messaging", ("messaging",)),
     ("Threads & cleanup", ("threads", "message-mod")),
@@ -1166,12 +896,6 @@ log = logging.getLogger(__name__)
 
 
 def tool_tab_sections(scope=None):
-    """Section structure for BOTH superadmin tool tabs (In-chat ops and MCP ops).
-
-    Same groups, same order, live from the registry. Consumers differ
-    (in-chat agent whitelist vs host-side MCP) but the catalog they edit
-    is one shape.
-    """
     scopes = set(scope) if isinstance(scope, (set, frozenset, tuple)) else ({scope} if scope else None)
     allowed = set(exposed_ops()) if scopes is None else {
         o.name for o in registry.ops() if o.scope in scopes}
@@ -1190,17 +914,6 @@ def tool_tab_sections(scope=None):
 
 
 def _grouped_tool_sections(sections, current, on_save):
-    """Render tool-tab sections as titled heading + select per bundle.
-
-    `sections` is tool_tab_sections() output. API groups are composed
-    into API_BUNDLES (conceptual, ≤25); behavioral is already two buckets
-    (Guild, User) and still chunks if a cog dump exceeds the cap. The
-    section title rides on its first heading, so it costs no extra v2
-    child. Yields ("heading", markdown) and ("select", _ToolSelect).
-
-    Each menu reports only changed options. The saver merges them with
-    current settings, including choices for temporarily unloaded cogs.
-    """
     by_gid = {}
     behavioral = []
     for _section_label, groups in sections:
@@ -1251,8 +964,6 @@ def _grouped_tool_sections(sections, current, on_save):
 
 
 class _ToolSelect(discord.ui.Select):
-    """Send only explicit changes, even if another panel saved in between."""
-
     def __init__(self, chunk, current, on_save, *, label, descriptions=None):
         self._on_save = on_save
         current_set = set(current)
@@ -1279,8 +990,6 @@ class _ToolSelect(discord.ui.Select):
 
 
 class _CatalogSelect(discord.ui.Select):
-    """Browse the global catalog or switch what this server uses."""
-
     def __init__(self, view, kind):
         self.panel = view
         self.kind = kind
@@ -1294,7 +1003,6 @@ class _CatalogSelect(discord.ui.Select):
             pid = view.mgmt_provider if self.manage else view.provider
             choices = [(m, m) for m in providers.get(pid, {}).get("models", {})]
         self.ids = [item[0] for item in choices]
-        # Reserve a navigation entry only for lists that overflow.
         size = SELECT_MAX_OPTIONS if len(choices) <= SELECT_MAX_OPTIONS else SELECT_MAX_OPTIONS - 1
         start = view.catalog_offsets.get(self.key, 0)
         if start >= len(choices) or len(choices) <= size:
@@ -1371,19 +1079,10 @@ class _AddProviderModal(discord.ui.Modal, title="Add OpenAI-compatible provider"
         await self._panel.rerender(interaction)
 
 
-# Representative cost stored when only a tier (not an exact price) is chosen
-# in the model modal. The value just needs to land inside the tier's cost
-# band (cheap <$1, standard $1–5); "pricy" stores nothing — unset already
-# means pricy.
 _TIER_REPRESENTATIVE_COST = {"cheap": 0.5, "standard": 2.5, "pricy": None}
 
 
 class _ModelModal(discord.ui.Modal):
-    """Add a model, or edit an existing one.
-
-    Cost drives the rate-limit tier, so the modal offers a tier dropdown for
-    the common case and an exact $/Mtok text field that overrides it."""
-
     def __init__(self, view: "AiSettingsView", *, edit: bool):
         self._panel = view
         self._edit = edit
@@ -1438,7 +1137,6 @@ class _ModelModal(discord.ui.Modal):
             await self._panel.rerender(interaction)
             return
         if cost is None:
-            # No exact price — the tier dropdown decides the stored cost.
             tier = self.tier.values[0] if self.tier.values else "pricy"
             cost = _TIER_REPRESENTATIVE_COST.get(tier)
         gpt = self._panel.gpt
@@ -1534,8 +1232,6 @@ class _CacheSettingsModal(discord.ui.Modal, title="Model input price and cache")
 
 
 class _ApiKeyModal(discord.ui.Modal, title="Set provider API key"):
-    """Key entry via modal — the value never appears in any channel."""
-
     def __init__(self, view: "AiSettingsView"):
         super().__init__()
         self._panel = view
@@ -1548,8 +1244,6 @@ class _ApiKeyModal(discord.ui.Modal, title="Set provider API key"):
         if not is_superadmin(interaction):
             await interaction.response.send_message("Requires superadmin.", ephemeral=True)
             return
-        # Model discovery is a network call — defer (update-message style) so
-        # the 3s interaction window can't expire under it.
         await interaction.response.defer()
         try:
             lines = await self._panel.gpt._do_setapikey(
@@ -1561,9 +1255,6 @@ class _ApiKeyModal(discord.ui.Modal, title="Set provider API key"):
 
 
 class _RemoveProviderModal(discord.ui.Modal, title="Remove provider"):
-    """Typed-confirmation gate: dropping a provider discards every model under
-    it plus its stored key, so a stray click must not be enough."""
-
     def __init__(self, view: "AiSettingsView"):
         super().__init__()
         self._panel = view
@@ -1583,16 +1274,13 @@ class _RemoveProviderModal(discord.ui.Modal, title="Remove provider"):
             return
         result = self._panel.gpt._do_removeprovider(interaction, target)
         if result.startswith("Removed"):
-            self._panel.mgmt_provider = None  # refresh_state picks a survivor
+            self._panel.mgmt_provider = None
             self._panel.mgmt_model = None
         self._panel.flash(result)
         await self._panel.rerender(interaction)
 
 
 class _ConfirmEveryoneModal(discord.ui.Modal, title="Open these to everyone?"):
-    """Asked when an op marked `confirm_everyone` is first set to Everyone.
-    Submitting saves the whole selection; dismissing saves nothing."""
-
     def __init__(self, view: "AiSettingsView", risky, bucket, selected, universe):
         super().__init__()
         self._panel = view
@@ -1620,8 +1308,6 @@ class _PersonalityModal(discord.ui.Modal, title="Set AI personality"):
     def __init__(self, view: "AiSettingsView"):
         super().__init__()
         self._panel = view
-        # Discord TextInput ceiling is 4000. Truncate default so a longer
-        # JSON store cannot 400 the modal (control.py already does this).
         stored = view.current_personality() or ""
         self.prompt = discord.ui.TextInput(
             label="Personality prompt",
@@ -1656,7 +1342,6 @@ class _NicknameModal(discord.ui.Modal, title="Set bot nickname"):
 
 
 def _fmt_secs(s: float) -> str:
-    """Humanize a period: 45s, 7.5min, 2.1h."""
     if s < 120:
         return f"{s:g}s"
     if s < 7200:
@@ -1665,16 +1350,7 @@ def _fmt_secs(s: float) -> str:
 
 
 class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
-    """Tabbed, single-invoker settings panel (Components V2).
-
-    Render order per page: tab buttons, then the page text, then the
-    controls. Admins get Server config; superadmins additionally get
-    Models & Providers and MCP.
-    """
-
     panel_command = "`!aisettings`"
-    # A Components-V2 message carries no separate content field, so expiry
-    # only disables the controls (the mixin skips the content edit on None).
     expiry_text = None
 
     def __init__(self, gpt_cog, user, guild):
@@ -1688,20 +1364,16 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
         self.access_page = 0
         self.catalog_offsets = {}
         self.message = None
-        self.mgmt_provider = None   # Models & Providers page browse state
+        self.mgmt_provider = None
         self.mgmt_model = None
-        self._flash = None          # one-render status line (last action result)
+        self._flash = None
         self.refresh_state()
         self._build()
 
-    # --- state -----------------------------------------------------------
     def refresh_state(self):
         pc = self.gpt.get_provider_config(self._cfg_ctx())
         self.provider = pc["provider"]
         self.model = pc["model"]
-        # Keep the browse state valid across CRUD ops: default to the guild's
-        # active provider, fall back to any survivor after a removal, and
-        # drop a model selection that no longer exists.
         all_providers = self.gpt.llm.get_all_providers()
         if self.mgmt_provider not in all_providers:
             self.mgmt_provider = self.provider if self.provider in all_providers \
@@ -1713,11 +1385,9 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
                 self.mgmt_model = None
 
     def flash(self, text: str):
-        """Queue a status line shown once in the next render."""
         self._flash = text
 
     def _cfg_ctx(self):
-        """Config resolves guild scope from a bare guild id (int)."""
         return self.guild.id if self.guild else None
 
     def current_personality(self):
@@ -1730,20 +1400,12 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
         return bool(self.bot.config.get(self._cfg_ctx(), "ai_enabled", True))
 
     def _whitelist(self):
-        # GLOBAL super-admin ceiling: {op_name: bool}. Absent/false => the op
-        # is disabled everywhere and never renders in any guild's Server tab.
         return self.bot.config.get_global(WHITELIST_KEY) or {}
 
     def _gate_cfg(self):
-        # Per-GUILD server-admin overrides: {op_name: "off"|"admin"|"everyone"}.
         return self.bot.config.get(self._cfg_ctx(), GATE_KEY) or {}
 
     def _server_gate_ops(self):
-        """The (group_label, [Op, ...]) sections the Server tab renders: only
-        WHITELISTED GUILD/SELF ops, grouped in OP_GROUPS order. A
-        non-whitelisted op is disabled globally, so it must NOT appear here
-        (both a context/clarity win and a correctness one — a guild admin
-        cannot enable what the super-admin has withheld)."""
         wl = self._whitelist()
         sections = []
         for gid, label, ops in registry.grouped():
@@ -1753,11 +1415,8 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
         return sections
 
     def _mcp_tools(self):
-        # Same resolver the MCP server build uses (incl. unset => full
-        # universe default).
         return resolve_mcp_tools(self.bot.config)
 
-    # --- layout ----------------------------------------------------------
     def _row(self, *items):
         row = discord.ui.ActionRow()
         for item in items:
@@ -1765,11 +1424,9 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
         return row
 
     def _sections(self, *, scope=None):
-        """Agent Ops and MCP share this catalog. See tool_tab_sections."""
         return tool_tab_sections(scope)
 
     def _add_tool_sections(self, sections, current, on_save):
-        """Add the section headings + per-group selects for a tool tab."""
         for kind, payload in _grouped_tool_sections(sections, current, on_save):
             if kind == "heading":
                 self.add_item(discord.ui.TextDisplay(payload))
@@ -1777,7 +1434,6 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
                 self.add_item(self._row(payload))
 
     def _add_gate_sections(self):
-        """Keep both access menus on the same page of tools."""
         gates = self._gate_cfg()
         tools = [(op, label) for label, ops in self._server_gate_ops() for op in ops]
         if not tools:
@@ -1820,12 +1476,6 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
             self.add_item(self._row(*buttons))
 
     def _whitelist_names(self):
-        """GUILD/SELF (plus unregistered) names the whitelist has set true.
-
-        Unregistered names are kept so an unloaded cog's choice survives a
-        save. Registered DM/GLOBAL names are omitted: this tab cannot speak
-        for them, and they are not in-chat tools.
-        """
         wl = self._whitelist()
         names = []
         for name, on in wl.items():
@@ -1850,10 +1500,6 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
 
     @property
     def is_super(self):
-        # LIVE, not snapshotted at view creation (codex review 2026-08-20): a
-        # superadmin demoted while their panel is open must lose the global
-        # tabs on the next rerender, not keep them until the view times out.
-        # (Saves already recheck live and refuse; this closes the view side.)
         return is_superadmin(self.bot.config, self.invoker_id)
 
     def _build(self):
@@ -1862,8 +1508,6 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
             self.page = "server"
         tabs = [self._tab_button("⚙ Server config", "server")]
         if self.is_super:
-            # Global-scope pages: invisible to non-superadmins, not merely
-            # disabled — a guild admin shouldn't even see the catalog knobs.
             tabs.append(self._tab_button("🧩 Models & Providers", "providers"))
             tabs.append(self._tab_button(TAB_AGENTOPS, "agentops"))
             tabs.append(self._tab_button(TAB_MCP, "mcp"))
@@ -1876,19 +1520,11 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
             self.add_item(self._row(self._history_select("min")))
             self.add_item(self._row(self._history_select("max")))
             self.add_item(self._row(self._tool_budget_select()))
-            # The server tab's universe is the WHITELISTED guild-scoped set:
-            # two membership selects (Admin only / Everyone; Off = unselected)
-            # writing this guild's agent_ops_gate. Non-whitelisted ops are
-            # disabled globally and are not rendered at all (see
-            # _server_gate_ops).
             self._add_gate_sections()
             self.add_item(self._row(self._ai_toggle_button(),
                                     self._personality_button(),
                                     self._nickname_button()))
         elif self.page == "agentops":
-            # Super-admin whitelist editor: the global on/off ceiling per
-            # GUILD-scoped op. DM/GLOBAL ops are MCP-only; the in-chat
-            # agent is confined to the invoking guild.
             self._add_tool_sections(
                 self._sections(scope={OpScope.GUILD, OpScope.SELF}), self._whitelist_names(),
                 self._save_whitelist)
@@ -1922,8 +1558,6 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
                                   opener=lambda: _RemoveProviderModal(self)),
             ))
         elif self.page == "mcp":
-            # MCP serves the WHOLE live registry (every scope) — an MCP
-            # caller is a host-side operator, not a guild member.
             self._add_tool_sections(
                 self._sections(), self._mcp_tools(), self._save_mcp_tools)
             self.add_item(self._row(
@@ -1931,7 +1565,6 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
                 self._mcp_server_toggle_button(),
             ))
 
-    # --- page text -------------------------------------------------------
     def _text(self):
         if self.page == "providers":
             body = self._providers_text()
@@ -2030,7 +1663,6 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
             "effect on the next bot restart."
         )
 
-    # --- buttons ---------------------------------------------------------
     def _ai_toggle_button(self):
         enabled = self._ai_enabled()
         btn = discord.ui.Button(
@@ -2144,8 +1776,6 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
 
     def _crud_button(self, label, *, opener, disabled=False,
                      style=discord.ButtonStyle.secondary):
-        """Button that opens a modal — superadmin-gated at open (the modal's
-        on_submit re-checks again; the button state is only cosmetic)."""
         btn = discord.ui.Button(label=label, style=style, disabled=disabled)
 
         async def cb(interaction: discord.Interaction):
@@ -2170,9 +1800,6 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
                     "Requires superadmin (this edits global bot config).",
                     ephemeral=True)
                 return
-            # _do_removemodel guards the provider's default model itself, so
-            # no extra confirm step: a misclick is always recoverable via
-            # ➕ Add model.
             result = self.gpt._do_removemodel(interaction, self.mgmt_model,
                                               self.mgmt_provider)
             self.mgmt_model = None
@@ -2201,9 +1828,6 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
         return btn
 
     def _mcp_server_toggle_button(self):
-        """On/off switch for the MCP ops server itself — the global config
-        boolean `mcp_ops_enabled` (moved out of .env 2026-08 so it's operable
-        from this panel). Like the tool set, it binds on the next restart."""
         enabled = bool(self.bot.config.get_global(ENABLE_CONFIG_KEY, False))
         btn = discord.ui.Button(
             label=f"🔌 MCP server: {'ON' if enabled else 'OFF'}",
@@ -2221,10 +1845,8 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
         btn.callback = cb
         return btn
 
-    # --- saves ------------------------------------------------------------
     @staticmethod
     def _merge_stored(stored, selected, universe):
-        """Keep live choices outside the edit, including any unloaded tools."""
         edited = set(universe)
         kept = [name for name in (stored or []) if name not in edited]
         return list(dict.fromkeys(kept + [n for n in selected if n in edited]))
@@ -2232,11 +1854,6 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
     async def _save_gate_bucket(self, interaction: discord.Interaction,
                                 bucket: str, selected, universe=None,
                                 *, confirmed=False):
-        """Server tab membership select: selected names become `bucket`
-        (admin/everyone); names that WERE that bucket and got deselected
-        become off. Other buckets are left alone so the two selects don't
-        clobber each other. Last click wins if an op is ticked in both
-        before the rerender."""
         if not is_admin(interaction):
             await interaction.response.send_message(
                 "Requires admin.", ephemeral=True)
@@ -2263,8 +1880,6 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
             elif gate_cfg.get(name) == bucket:
                 gate_cfg[name] = GATE_OFF
         if risky and not confirmed:
-            # The operator may open anything to everyone; this only makes
-            # sure it is on purpose. Nothing is saved unless they confirm.
             await interaction.response.send_modal(
                 _ConfirmEveryoneModal(self, risky, bucket, selected, universe))
             return
@@ -2273,11 +1888,6 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
 
     async def _save_whitelist(self, interaction: discord.Interaction, selected,
                               universe=None):
-        """Super-admin In-chat ops tab: the GLOBAL {op_name: bool} whitelist
-        of GUILD/SELF ops — the ceiling for every in-chat agent.
-        Reuses the offline-preserving merge so an op whose cog is unloaded
-        stays whitelisted across a save. Registered DM/GLOBAL names are
-        dropped: they are not in-chat tools."""
         if not is_superadmin(interaction):
             await interaction.response.send_message(
                 "Requires superadmin (this edits global bot config).",
@@ -2290,18 +1900,10 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
             live_guild if universe is None else universe)
         merged = [n for n in merged
                   if (op := registry.get(n)) is None or op.scope in {OpScope.GUILD, OpScope.SELF}]
-        # Store as an explicit {name: True} map: absent/false both read as
-        # disabled, so an off op simply drops out of the map.
         self.bot.config.set_global(WHITELIST_KEY, {n: True for n in merged})
         await self.rerender(interaction)
 
     async def _clear_whitelist(self, interaction: discord.Interaction, _selected):
-        """"Clear all" on the In-chat ops tab disables every op globally,
-        including names whose cog is currently unloaded — same reasoning as
-        the MCP "Clear all": the super-admin locking the agent surface down is
-        speaking for everything, so a carried-through offline name would sit
-        silently armed. Names the tab could not render are named in the flash
-        so nothing disappears invisibly."""
         if not is_superadmin(interaction):
             await interaction.response.send_message(
                 "Requires superadmin.", ephemeral=True)
@@ -2323,7 +1925,6 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
             return
         stored = self.bot.config.get_global("mcp_tools_enabled")
         if stored is None:
-            # With no explicit list, every exposed tool starts enabled.
             stored = self._mcp_tools()
         merged = self._merge_stored(stored, selected,
                                     exposed_ops() if universe is None else universe)
@@ -2332,13 +1933,6 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
         await self.rerender(interaction)
 
     async def _clear_mcp_tools(self, interaction: discord.Interaction, _selected):
-        """"Clear all" means ALL, so it deliberately bypasses _merge_stored.
-
-        The merge exists to protect names a per-group select could not speak
-        for (their cog is unloaded), but an operator locking the MCP surface
-        down before exposing the MCP port is speaking for everything —
-        carrying an unrenderable name through would leave it silently armed
-        to return on the next restart, with nothing in the UI to reveal it."""
         if not is_superadmin(interaction):
             await interaction.response.send_message(
                 "Requires superadmin.", ephemeral=True)
@@ -2351,15 +1945,11 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
         self.flash(f"Cleared — MCP changes take effect on next bot restart.{note}")
         await self.rerender(interaction)
 
-    # --- lifecycle -------------------------------------------------------
     async def rerender(self, interaction: discord.Interaction):
         self.refresh_state()
         try:
             self._build()
         except ValueError as exc:
-            # A failed rebuild used to raise inside the button/select
-            # callback with no response, which Discord surfaces as a
-            # timeout. Answer instead so a save is not silently lost.
             log.exception("aisettings _build failed")
             if not interaction.response.is_done():
                 await interaction.response.send_message(
@@ -2380,5 +1970,4 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
 
 
 async def setup(bot):
-    """Every cog needs a setup function like this."""
     await bot.add_cog(Gpt(bot))

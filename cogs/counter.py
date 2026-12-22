@@ -1,11 +1,3 @@
-"""Explicitly enabled counting channels; Discord history owns the count.
-
-Strict channels delete anything except the next integer. Non-strict
-channels allow chatter and mark wrong numbers with a reaction instead; the
-history scan skips messages the bot marked, so no count is stored. A channel
-falls back to non-strict when the bot lacks Manage Messages there.
-"""
-
 import asyncio
 import re
 from typing import Literal
@@ -161,11 +153,8 @@ class Counter(commands.Cog):
         strict = message.channel.id not in self._nonstrict(message.guild.id)
         number = _number(message.content)
         if not strict and number is None:
-            return  # Non-strict channels allow chatter.
+            return
         previous = None
-        # before is essential: later burst messages must not move this
-        # message's baseline. No saved number can survive a deletion. No
-        # number in the last 1000 messages counts as a fresh start.
         async for prior in message.channel.history(limit=1000, before=message, oldest_first=False):
             if prior.author.bot or _marked_wrong(prior):
                 continue
@@ -178,13 +167,13 @@ class Counter(commands.Cog):
                 await message.delete()
                 return
             except discord.NotFound:
-                return  # Already deleted by a moderator or another listener.
+                return
             except discord.Forbidden:
                 self._downgrade(message.guild.id, message.channel.id)
                 if number is None:
                     return
         if valid:
-            if _marked_wrong(message):  # An edit fixed a marked number.
+            if _marked_wrong(message):
                 await message.remove_reaction(WRONG, message.guild.me)
         elif not _marked_wrong(message):
             await message.add_reaction(WRONG)
@@ -205,7 +194,7 @@ class Counter(commands.Cog):
         try:
             message = await channel.fetch_message(payload.message_id)
         except discord.NotFound:
-            return  # A deleted message does not mean its channel was deleted.
+            return
         except discord.Forbidden:
             self._remove(payload.guild_id, payload.channel_id)
             self.bot.logger.warning("Counting disabled in channel %s: message history inaccessible",

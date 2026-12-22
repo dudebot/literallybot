@@ -1,4 +1,3 @@
-"""Assign an existing role and clean recent messages after a trap is triggered."""
 import asyncio
 from copy import deepcopy
 from datetime import timedelta
@@ -48,7 +47,6 @@ class Honeypot(commands.Cog):
 
     async def configure(self, guild, channel, role=None, enabled=True,
                         minutes=DEFAULT_MINUTES, strip_all_other_roles=False):
-        """Shared configuration service; callers supply authorization and scope."""
         if type(minutes) is not int or not 0 <= minutes <= 10080:
             raise ValueError("Cleanup must be 0–10080 whole minutes (0 deletes only the trigger).")
         settings = self._settings(guild)
@@ -78,7 +76,6 @@ class Honeypot(commands.Cog):
 
     async def _apply_roles(self, member, role, strip_all_other_roles):
         try:
-            # Revalidate: an operator may have changed the role since setup.
             self._validate_role(member.guild, role)
             await member.add_roles(role, reason=REASON, atomic=True)
         except (ValueError, discord.HTTPException) as exc:
@@ -138,7 +135,6 @@ class Honeypot(commands.Cog):
             except discord.HTTPException as exc:
                 failures.append(f"history {channel.id}: {type(exc).__name__}")
 
-        # Also scan the trigger's thread if active-thread discovery is unavailable.
         await clean(message.channel)
         for channel in message.guild.channels:
             if hasattr(channel, "history"):
@@ -151,8 +147,6 @@ class Honeypot(commands.Cog):
                 continue
             queries = [{"limit": None}]
             if isinstance(channel, discord.TextChannel):
-                # Unjoined private archives require Manage Threads. If absent,
-                # still enumerate joined archives and report incomplete coverage.
                 if perms.manage_threads:
                     queries.append({"limit": None, "private": True})
                 else:
@@ -161,8 +155,6 @@ class Honeypot(commands.Cog):
             for query in queries:
                 try:
                     async for thread in channel.archived_threads(**query):
-                        # Joined private listings sort by join time, not archive
-                        # time. They cannot use this early termination shortcut.
                         if (not query.get("joined") and thread.archive_timestamp
                                 and thread.archive_timestamp < after):
                             break
@@ -189,7 +181,6 @@ class Honeypot(commands.Cog):
         if key in self._active:
             failures = []
             deleted = await self._delete(message, failures)
-            # Report separately: this deletion is outside the running scan's count.
             await self._report(message.guild, f"Honeypot concurrent trigger {message.id} by {message.author.id}: "
                                + ("; ".join(failures) if failures else f"deleted {deleted} additional messages."))
             return

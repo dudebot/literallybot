@@ -1,4 +1,3 @@
-"""Build both help menus from the commands registered by loaded cogs."""
 import inspect
 import re
 
@@ -10,7 +9,6 @@ from core.permissions import GATE_SUPERADMIN, gate_of, get_superadmins, is_admin
 
 
 async def _slash_commands(command, ctx):
-    """Check every level before exposing a group's subcommands."""
     if command.guild_only and ctx.guild is None:
         return
     checks = getattr(command, "checks", ()) or getattr(command, "__discord_app_commands_checks__", ())
@@ -18,8 +16,6 @@ async def _slash_commands(command, ctx):
         return
     for check in checks:
         if ctx.interaction is None:
-            # A prefix invocation can't run Interaction predicates. Consult
-            # the same access metadata as the command decorators.
             allowed = is_superadmin(ctx) if gate_of(check) == GATE_SUPERADMIN else is_admin(ctx)
         else:
             try:
@@ -39,7 +35,6 @@ async def _slash_commands(command, ctx):
 
 
 async def _entries(ctx, prefix, slash):
-    """Collapse equivalent spellings into one line, preferring the slash description."""
     entries = {}
     for command in prefix:
         if command.name == "claimsuper" and get_superadmins(ctx.bot.config):
@@ -51,7 +46,6 @@ async def _entries(ctx, prefix, slash):
                 continue
         except commands.CommandError:
             continue
-        # short_doc stops at the first physical line, often mid-sentence.
         paragraph = (command.help or "").split("\n\n", 1)[0]
         summary = re.split(r"(?<=\.)\s+", " ".join(paragraph.split()), maxsplit=1)[0]
         names = [command.name, *sorted(command.aliases, key=len)[:3]]
@@ -70,7 +64,6 @@ async def _entries(ctx, prefix, slash):
 
 
 async def build_help_pages(bot, ctx):
-    """Keep whole commands together within Discord's field and embed limits."""
     sections = [(name, cog.get_commands(), cog.get_app_commands())
                 for name, cog in sorted(bot.cogs.items())]
     sections.append(("Other", [c for c in bot.commands if c.cog is None], []))

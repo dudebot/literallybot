@@ -16,8 +16,7 @@ and verify the result from the user’s point of view.
 - **Config:** [API and key registry](docs/config-system.md). Document new keys there.
 - **Who may do what, the AI agent path, MCP:** [architecture](docs/architecture.md)
   and [security](docs/security.md).
-- **Logging and tests:** [error handling](docs/error-handling.md) and the
-  [test policy](docs/testing.md#test-quality-and-development-checks).
+- **Logging:** [error handling](docs/error-handling.md).
 - **Why something is the way it is:** [decision records](docs/decision-records.md).
   The newest entry wins; older ones may be marked superseded.
 
@@ -76,30 +75,18 @@ adding a tool.
   panel views.
 - No blocking calls in async handlers (`asyncio.to_thread` for file, network
   and subprocess work). No runtime data or credentials in git.
-- This repo is upstream of other deployments: fix shared code here and keep
-  it deployment-neutral.
 
-## Verify changes
+## Changing code
 
-Run the [test suite](docs/testing.md) before restarting. Follow the
-[restart guide](docs/cog-development.md#testing--restarting-tips) for code
-changes. Startup publishes global slash commands. `!sync clean` removes old
-guild copies in the current server.
+This repo has no tests and no code comments. Do not add either. A docstring
+stays only where the program shows it to someone: command help, the feature
+list and script usage.
 
-`venv/bin/python -m pytest tests/`. Use real `Config` with temporary storage
-(see `tests/conftest.py`); mock only external I/O. `tests/test_architecture.py`
-enforces the import and ownership rules above.
+Check a change by running it and trying to break it, with throwaway scripts
+kept outside the repo and deleted afterwards. Say what you ran and what it
+printed.
 
-- Add a test only after you have seen it fail on deliberately broken code.
-  Break the behaviour the natural way (invert the check, drop the call),
-  watch the test fail, then restore the source.
-- Its docstring names the breakage it catches (`"""Catches: ..."""`).
-- No tests for coverage or count. No schema, payload, constant or
-  forwarding checks; no tests that restate the implementation.
-- Never report a pass count as evidence. Show what the change does: the
-  command, what it did, what it printed.
-- Delete throwaway checks before handing off.
-
-Each retained test, the breakage that kills it and why it stays are in
-[the test audit](docs/TEST_AUDIT.md); policy detail is in
-[testing](docs/testing.md).
+Code changes need a restart; follow the
+[restart guide](docs/cog-development.md#restarting-tips). Startup publishes
+global slash commands. `!sync clean` removes old guild copies in the current
+server.

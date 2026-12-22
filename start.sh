@@ -1,10 +1,4 @@
 #!/bin/sh
-# Start the bot: build the venv if it isn't there, install requirements
-# when they've changed, run the bot. The bot itself handles the token — it
-# reads $DISCORD_TOKEN, else its saved config, else prompts you for one.
-#
-# Kept deliberately dumb and readable: anyone should be able to see exactly
-# what this does to their machine before running it.
 set -e
 cd "$(dirname "$0")"
 
@@ -29,8 +23,6 @@ if ! venv/bin/python -c '' >/dev/null 2>&1; then
   }
 fi
 
-# Reinstall only when requirements.txt is newer than the last successful
-# install, so a normal start doesn't wait on pip.
 STAMP=venv/.requirements-stamp
 if [ ! -f "$STAMP" ] || [ requirements.txt -nt "$STAMP" ]; then
   echo "Installing dependencies..."

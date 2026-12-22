@@ -1,15 +1,3 @@
-"""Per-guild media library.
-
-Ops: `list_media` and `post_media` are cog-provided behavioral primitives
-(see docs/cog-development.md). Both call the same services the `!<name>`
-listener does (`_guild_files` / `_find_file` / `_post_file`), so an agent
-posting a library item and a user typing `!poggers` resolve the name by the
-identical prefix rule.
-
-`post_media` deliberately SENDS rather than returning a host path: the
-library is public (any member can post any item with `!<name>`), whereas
-the library interface resolves names without returning host filesystem paths.
-"""
 import os
 import tempfile
 from pathlib import Path
@@ -27,28 +15,22 @@ from core.ops import OpParam, OpScope, ParamKind, op
 from core.panels import InvokerOnlyView, panel_slash_pin, select_page
 from core.permissions import is_admin
 
-_DOWNLOAD_TIMEOUT = (10, 15)  # connect/read inactivity, in seconds
+_DOWNLOAD_TIMEOUT = (10, 15)
 _DOWNLOAD_SECONDS = 120
 _MAX_LIBRARY_FILE_BYTES = 100 * 1024 * 1024
 
 
 def _serialize_media_list(result: dict) -> dict:
-    """Wire payload for `list_media`. Names only — the host paths behind them
-    are deliberately not exposed (see the module docstring)."""
     names = list(result.get("names") or [])
     return {"names": names, "count": len(names)}
 
 
 def _serialize_posted_media(result: dict) -> dict:
-    """Wire payload for `post_media`. `name` is what actually matched (the
-    caller may have passed a prefix), and message_id travels as a string for
-    the 2**53 reason ids do (see core/ops.py)."""
     return {"status": result["status"], "name": result["name"],
             "message_id": str(result["message_id"])}
 
 
 def _format_size(num_bytes):
-    """Human-readable file size for the panel listing."""
     size = float(num_bytes)
     for unit in ('B', 'KB', 'MB'):
         if size < 1024:
@@ -57,9 +39,7 @@ def _format_size(num_bytes):
     return f'{size:.1f} GB'
 
 class Media(commands.Cog):
-    """Per-guild media library: `!<name>` posts the guild's file of that
-    name. Each guild's files live in media/<guild_id>/ (runtime data, not
-    in git) — libraries never bleed across guilds, and DMs have none."""
+    """Server media library: `!<name>` posts the matching file."""
 
     def __init__(self, bot):
         self.bot = bot
@@ -72,7 +52,6 @@ class Media(commands.Cog):
 
     @staticmethod
     def _validate_name(name):
-        """Names are literal basenames, never paths, globs or yt-dlp templates."""
         if (not isinstance(name, str) or len(name) < 2
                 or name in ('.', '..') or name.startswith('.')
                 or any(c in name for c in '/\\*?[]%')
@@ -94,7 +73,6 @@ class Media(commands.Cog):
         return str(path)
 
     def _guild_files(self, guild):
-        """Filenames in the guild's media dir that are valid library names."""
         files = []
         for path in guild_media_files(guild.id):
             try:
@@ -104,27 +82,12 @@ class Media(commands.Cog):
         return files
 
     def _is_media_command(self, ctx, error):
-        """Return True if the failed command matches a media file in the
-        invoking guild (suppress the CommandNotFound error)."""
         if ctx.guild is None or not ctx.message.content.startswith('!'):
             return False
         file_name = ctx.message.content[1:]
         return self._find_file(ctx.guild, file_name) is not None
 
-    # --- services ---------------------------------------------------------
-    #
-    # Headless logic shared by the `!<name>` listener and the cog ops. Plain
-    # objects in, plain data out; the ops never touch an Interaction.
-
     def _find_file(self, guild, name):
-        """Filename in this guild's library matching `name` by prefix, or
-        None. The 2-character floor is what stops `!a` sweeping the library
-        (and it also keeps `!` itself inert).
-
-        Deliberately does NOT strip: the `!<name>` listener never did, so
-        `!pog ` with a trailing space is inert and stays inert. The op strips
-        its own argument before calling in, where a stray space is a caller
-        typo rather than a message the user chose to send."""
         name = str(name).lower()
         try:
             self._validate_name(name)
@@ -136,12 +99,6 @@ class Media(commands.Cog):
         return None
 
     async def _post_file(self, guild, channel, name):
-        """Send the library item matching `name` into `channel`.
-
-        Returns {"status": "posted", "name": <matched filename>,
-        "message_id": int}. Raises ValueError when nothing matches — the
-        library is per guild, so a name from another guild is simply absent.
-        """
         file = self._find_file(guild, name)
         if file is None:
             raise ValueError(
@@ -159,24 +116,12 @@ class Media(commands.Cog):
             return
 
         if message.content.startswith('!'):
-            # Branch on _find_file rather than catching _post_file's ValueError:
-            # a `!` message that names nothing is simply not a media command
-            # (every other command in the bot starts the same way), while a
-            # ValueError raised by File()/channel.send() is a real failure that
-            # must keep reaching the error handler.
             if self._find_file(message.guild, message.content[1:]) is None:
                 return
             await self._post_file(message.guild, message.channel,
                                   message.content[1:])
 
     def _trim_media(self, file_path, start_ms, end_ms):
-        """Trim media file in place using ffmpeg. Returns True on success.
-
-        Args:
-            file_path: Path to the media file
-            start_ms: Where to start from
-            end_ms: Where to end
-        """
         base, ext = os.path.splitext(file_path)
         temp_path = f'{base}_tmp{ext}'
         duration_ms = end_ms - start_ms
@@ -198,8 +143,6 @@ class Media(commands.Cog):
         return True
 
     def _do_addmedia(self, guild, link, file_name, start_ms, end_ms):
-        # Called in worker threads: reject excess work instead of occupying
-        # executor workers waiting for another download to finish.
         with self._download_lock:
             if guild.id in self._downloading_guilds:
                 return 'A media download is already running for this server.'
@@ -213,11 +156,6 @@ class Media(commands.Cog):
                 self._downloading_guilds.discard(guild.id)
 
     def _download_media(self, guild, link, file_name, start_ms, end_ms):
-        """Download (and optionally trim) a file into the guild's library.
-
-        Synchronous — the panel runs it via asyncio.to_thread so a slow
-        yt-dlp download can't stall the event loop. Returns the result
-        message shown in the panel."""
         file_name = file_name.lower()
         try:
             self._validate_name(file_name)
@@ -236,29 +174,21 @@ class Media(commands.Cog):
         except (OSError, ValueError) as e:
             return f'Cannot access media library: {e}'
 
-        # Check for prefix conflicts with existing files (within this guild)
         for existing in self._guild_files(guild):
             existing_base = os.path.splitext(existing)[0]
-            # New file would be shadowed by existing (existing is shorter prefix)
             if file_name.startswith(existing_base):
                 return f"Conflict: `!{file_name}` would be captured by existing `{existing}`"
-            # New file would shadow existing (new is shorter prefix)
             if existing_base.startswith(file_name):
                 return f"Conflict: `!{file_name}` would shadow existing `{existing}`"
 
-        # Check if it's a direct media URL
         clean_url = link.split('?')[0]
         direct_extensions = ('.mp4', '.ogg', '.webm', '.mp3')
         file_path = None
 
-        # A fresh staging directory prevents downloader/ffmpeg temporary files
-        # from following pre-existing symlinks in the library.
         staging = tempfile.TemporaryDirectory(prefix='download-', dir=media_dir)
         download_dir = staging.name
         upload_limit = min(getattr(guild, 'filesize_limit', 10 * 1024 * 1024),
                            _MAX_LIBRARY_FILE_BYTES)
-        # Allow room for separate audio/video streams and trimming a larger
-        # source; the published file must still fit the guild upload limit.
         source_limit = upload_limit * 2
         deadline = time.monotonic() + _DOWNLOAD_SECONDS
 
@@ -273,7 +203,6 @@ class Media(commands.Cog):
 
         try:
             if clean_url.lower().endswith(direct_extensions):
-                # Direct file download - extract extension from URL
                 file_extension = clean_url.split('.')[-1].lower()
                 file_path = self._media_path(download_dir, f'{file_name}.{file_extension}')
 
@@ -288,7 +217,6 @@ class Media(commands.Cog):
                             check_download({'downloaded_bytes': downloaded})
                             f.write(chunk)
             else:
-                # yt-dlp download - let it determine extension
                 ydl_opts = {
                     'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
                     'outtmpl': os.path.join(download_dir, f'{file_name}.%(ext)s'),
@@ -308,12 +236,9 @@ class Media(commands.Cog):
                     try:
                         ydl.download([link])
                     except yt_dlp.utils.MaxDownloadsReached:
-                        # yt-dlp raises this after successfully completing the
-                        # one item allowed by max_downloads.
                         pass
                 check_download()
 
-                # Find what yt-dlp created (exclude temp files)
                 matches = [self._media_path(download_dir, name)
                            for name in os.listdir(download_dir)
                            if name.startswith(f'{file_name}.')
@@ -323,9 +248,7 @@ class Media(commands.Cog):
                     return 'Download appeared to succeed but no file was created.'
                 file_path = matches[0]
 
-            # Trim if requested
             if start_ms is not None or end_ms is not None:
-                # If only start_ms provided, treat as "first N ms"
                 if start_ms is not None and end_ms is None:
                     end_ms = start_ms
                     start_ms = 0
@@ -350,17 +273,12 @@ class Media(commands.Cog):
         finally:
             staging.cleanup()
 
-    # ---- admin UI -------------------------------------------------------
-
     @app_commands.command(name="media",
                           description="Open the media-library panel")
     @app_commands.guild_only()
     @panel_slash_pin()
     @app_commands.check(is_admin)
     async def media_slash(self, interaction: discord.Interaction):
-        """Ephemeral twin of `!media` (#76). Authorization is
-        `@app_commands.check(is_admin)`. The picker pin is Manage Messages
-        so ordinary members do not see the command."""
         view = MediaView(self, interaction.user, interaction.guild)
         await interaction.response.send_message(
             embed=view.render_embed(), view=view, ephemeral=True)
@@ -370,16 +288,9 @@ class Media(commands.Cog):
     @commands.guild_only()
     @commands.check(is_admin)
     async def media_panel(self, ctx):
-        """Open the media-library panel. Posts PUBLICLY — use /media for a
-        private one (#76)."""
+        """Open the media-library panel."""
         view = MediaView(self, ctx.author, ctx.guild)
         view.message = await ctx.send(embed=view.render_embed(), view=view)
-
-    # --- ops --------------------------------------------------------------
-    #
-    # Registered against the live cog instance by LiterallyBot.add_cog and
-    # dropped on unload. Access follows tool settings. Adding/deleting
-    # library items stays behind the admin panel.
 
     @op(
         "list_media",
@@ -465,7 +376,6 @@ class _AddMediaModal(discord.ui.Modal, title="Add media file"):
                 self._panel.flash("⚠ Trim must be `end` or `start-end` in ms — nothing added.")
                 await self._panel.rerender(interaction)
                 return
-        # Download can take a while: defer, run off-loop, then re-render.
         await interaction.response.defer()
         import asyncio
         result = await asyncio.to_thread(
@@ -500,8 +410,6 @@ class _FileSelect(discord.ui.Select):
 
 
 class MediaView(InvokerOnlyView, discord.ui.View):
-    """Single-invoker ephemeral panel: file list + Add / Delete (two-click)."""
-
     panel_command = "!media"
 
     def __init__(self, cog: Media, user, guild):
@@ -510,7 +418,7 @@ class MediaView(InvokerOnlyView, discord.ui.View):
         self.guild = guild
         self.invoker_id = user.id
         self.selected = None
-        self.confirming = False   # armed delete: next click actually deletes
+        self.confirming = False
         self.message = None
         self._flash = None
         self._build()
@@ -547,8 +455,6 @@ class MediaView(InvokerOnlyView, discord.ui.View):
                 await interaction.response.send_message("Select a file first.", ephemeral=True)
                 return
             if not self.confirming:
-                # First click arms; the relabeled button makes the second
-                # click an explicit confirmation (deletes are unrecoverable).
                 self.confirming = True
                 self.flash(f"Click **⚠ Confirm delete** to remove `{self.selected}`.")
                 await self.rerender(interaction)

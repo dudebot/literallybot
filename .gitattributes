@@ -1,7 +1,5 @@
-# Auto detect text files and perform LF normalization
 * text=auto eol=crlf
 
-# Specific file types
 *.py text eol=crlf
 *.js text eol=crlf
 *.jsx text eol=crlf
@@ -14,7 +12,6 @@
 *.yaml text eol=crlf
 *.sh text eol=lf
 
-# Binary files
 *.png binary
 *.jpg binary
 *.jpeg binary

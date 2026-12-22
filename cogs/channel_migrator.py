@@ -23,7 +23,7 @@ MessageEntry = Dict[str, Any]
 class ChannelMigrator(commands.Cog):
     """Tools for exporting and replaying channel history bundles."""
 
-    CHAR_LIMIT = 1900  # Leave headroom for metadata
+    CHAR_LIMIT = 1900
     POST_DELAY = 0.3
     ASSET_DELAY = 1.0
     STORAGE_DIR = Path("backups") / "channel_exports"
@@ -36,8 +36,6 @@ class ChannelMigrator(commands.Cog):
         self.storage_dir = self.STORAGE_DIR
         self.storage_dir.mkdir(parents=True, exist_ok=True)
         self._no_mentions = discord.AllowedMentions.none()
-        # Created lazily in _session(): __init__ runs in a sync context where
-        # aiohttp.ClientSession() may not have a running event loop.
         self._http_session: Optional[aiohttp.ClientSession] = None
 
     @commands.command(name="backupchannel", hidden=True)
@@ -181,7 +179,6 @@ class ChannelMigrator(commands.Cog):
             await self._http_session.close()
 
     def _session(self) -> aiohttp.ClientSession:
-        """Return the shared HTTP session, creating it on first use."""
         if self._http_session is None or self._http_session.closed:
             self._http_session = aiohttp.ClientSession()
         return self._http_session
@@ -244,7 +241,7 @@ class ChannelMigrator(commands.Cog):
         if channel is None:
             return ctx.channel if self._is_text_channel(ctx.channel) else None
         if self._is_text_channel(channel):
-            return channel  # type: ignore[return-value]
+            return channel
 
         channel_id = self._parse_channel_id(str(channel))
         if channel_id is None:
@@ -493,8 +490,6 @@ class ChannelMigrator(commands.Cog):
         return None
 
     def _chunk_text(self, text: str, limit: int) -> List[str]:
-        # Shared Discord-limit splitter (core.messages) — this method kept as a
-        # thin named seam so callers keep their 1900-char headroom limit.
         if not text:
             return []
         from core.messages import recursive_split

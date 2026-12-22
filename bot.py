@@ -1,10 +1,3 @@
-"""literallybot — a general-purpose Discord bot built on discord.py.
-
-Entry point: creates the bot, loads feature cogs from cogs/ using explicit
-recovery protection and the global `disabled_cogs` config, and wires logging, error
-handling, and the optional MCP ops server. Runtime configuration lives in
-configs/ as JSON.
-"""
 from discord.ext import commands
 import discord
 from dotenv import load_dotenv
@@ -19,12 +12,9 @@ from core.error_handler import (
     handle_command_error, handle_app_command_error, handle_event_error,
     handle_cog_load_failures
 )
-# Logging setup
 import logging
 from logging.handlers import RotatingFileHandler
-# Ensure logs directory exists
 os.makedirs('logs', exist_ok=True)
-# Configure logging
 logging.basicConfig(level=logging.INFO,
     format='%(asctime)s %(levelname)s:%(name)s: %(message)s',
     handlers=[
@@ -35,20 +25,6 @@ logger = logging.getLogger(__name__)
 
 class LiterallyBot(commands.Bot):
     async def setup_hook(self):
-        """Runs once after login, BEFORE the gateway connects.
-
-        Cogs (and the persistent-view registrations their setup() functions
-        perform via bot.add_view / bot.add_dynamic_items) must be in place
-        before any component interaction can arrive — on_ready is too late
-        and fires again on every reconnect.
-
-        It is also the token-verification boundary (#83): discord.py reaches
-        setup_hook only after the REST login succeeded, so a token typed at the
-        first-run prompt is written to disk here and nowhere earlier. An env-
-        supplied token is never a candidate (core.bootstrap.run_bot leaves
-        `_pending_token` None for it), and the attribute is cleared after the
-        write so a reconnect can't re-persist.
-        """
         pending = getattr(self, "_pending_token", None)
         if pending:
             self._pending_token = None
@@ -61,25 +37,9 @@ class LiterallyBot(commands.Bot):
         await load_cogs()
 
     async def add_cog(self, cog, **kwargs):
-        """Register the cog's `@op(...)` methods as it loads.
-
-        Mirrors discord.py's own CogMeta/_eject lifecycle: a cog's ops live
-        exactly as long as the cog does. In practice that means the whole
-        process lifetime — the cog set is fixed at boot (#86), so this runs
-        during startup and its `remove_cog` twin at shutdown teardown. The
-        pairing is kept general anyway: it is what makes ops fail CLOSED if
-        a cog ever goes away mid-run.
-
-        Registration is all-or-none inside the registry. If it raises (a
-        duplicate op name, a malformed declaration), the cog is ejected
-        again before the error propagates: discord.py must not end up
-        holding a loaded cog whose ops silently aren't there.
-        """
         try:
             await super().add_cog(cog, **kwargs)
         except BaseException:
-            # cog_load may register reports before discord.py rejects a slash
-            # command collision; that path does not always invoke cog_unload.
             if self.get_cog(cog.qualified_name) is not cog:
                 event_registry.unregister(cog)
             raise
@@ -96,13 +56,6 @@ class LiterallyBot(commands.Bot):
                         f"{', '.join(names)}")
 
     async def remove_cog(self, name, **kwargs):
-        """Drop the cog's ops as it unloads.
-
-        The unregistration runs in a `finally` so a cog whose own teardown
-        raises still leaves no orphaned ops behind — a registered op whose
-        owning cog is gone would fail at call time with a confusing error
-        and would keep its name reserved against the next registration.
-        """
         cog = self.get_cog(name)
         try:
             return await super().remove_cog(name, **kwargs)
@@ -115,17 +68,12 @@ class LiterallyBot(commands.Bot):
                                 f"{', '.join(removed)}")
 
 
-# Nothing the bot sends may ping @everyone or a role unless a call says so:
-# replies quote user text and provider errors verbatim.
 bot = LiterallyBot(command_prefix='!', intents=discord.Intents.all(),
                    allowed_mentions=discord.AllowedMentions(everyone=False, roles=False))
-# Attach central logger to bot for use in cogs
 bot.logger = logger
 bot.config = Config()
 
-# Load feature cogs selected by discovery and explicit recovery protection.
 async def load_cogs():
-    """Load enabled feature cogs, with recovery protection owned by discovery."""
     from core.cog_discovery import list_cog_modules
 
     failed_cogs = []
@@ -142,18 +90,8 @@ async def load_cogs():
 
 @bot.event
 async def on_ready():
-    """Called on connect (and reconnect): syncs application commands once
-    per process. Cogs are loaded in LiterallyBot.setup_hook (before the
-    gateway connects) so persistent views are registered before any click
-    arrives; status rotation lives in cogs/status.py."""
-
     logger.info(f'{bot.user.name} is online and ready!')
 
-    # First-run superadmin (#83): on a fresh install the `superadmins` list is
-    # empty, and the application owner is granted it automatically instead of
-    # having to discover the `!claimsuper` incantation. Gated on the empty
-    # list ONLY, so an existing deployment is never touched. Guarded by the
-    # same once-per-process flag family as the tree sync — on_ready refires.
     if not getattr(bot, "_superadmin_bootstrapped", False):
         bot._superadmin_bootstrapped = True
         try:
@@ -162,9 +100,6 @@ async def on_ready():
             logger.error("Superadmin bootstrap failed; use !claimsuper.",
                          exc_info=True)
 
-    # on_ready refires on reconnect — only sync the command tree once per
-    # process (Control's !sync command handles manual re-syncs).
-    # Guild copies shadow global commands and can outlive a release.
     if not getattr(bot, "_synced", False):
         try:
             await bot.tree.sync()
@@ -173,13 +108,6 @@ async def on_ready():
             logger.error("Slash command sync failed; run !sync to retry.",
                          exc_info=True)
 
-    # MCP ops server — OFF unless the `mcp_ops_enabled` global config bool is
-    # set. Default bind is 127.0.0.1. MCP_OPS_HOST may set a LAN address, or
-    # 0.0.0.0 / :: together with MCP_OPS_TRUSTED_HOSTS. Bearer auth stays
-    # mandatory (a token is generated and stored in global config if none is
-    # configured). See core/mcp_server.py.
-    # Started here, not in setup_hook, so its tool surface is built from a
-    # registry that already has every cog's ops in it.
     if getattr(bot, '_mcp_ops_task', None) is None:
         try:
             from core.mcp_server import maybe_start_in_bot
@@ -192,13 +120,6 @@ async def on_ready():
 @bot.event
 async def on_message(message):
     if message.author.bot:
-        # discord.py's process_commands drops ALL bot-authored messages, so a
-        # bot (including this bot itself, e.g. via its MCP ops server) can
-        # never trigger a command through the normal path. Config-gated shim:
-        # authors on the global `command_author_allowlist` (default empty =
-        # feature off) get their prefixed messages processed as commands.
-        # Requiring the command prefix keeps this bot's own replies — which
-        # never start with the prefix — from re-triggering commands.
         allowlist = bot.config.get(None, "command_author_allowlist", scope="global") or []
         if message.author.id in allowlist:
             prefixes = await bot.get_prefix(message)
@@ -207,11 +128,6 @@ async def on_message(message):
             if any(message.content.startswith(p) for p in prefixes):
                 ctx = await bot.get_context(message)
                 if not ctx.valid and message.author.id == bot.user.id:
-                    # Bot.get_context early-returns WITHOUT prefix/command
-                    # parsing for self-authored messages (discord.py 2.x,
-                    # ext/commands/bot.py). Finish the identical parse here
-                    # so an allowlisted self-invocation (e.g. sent through
-                    # the bot's own MCP ops server) still resolves.
                     prefix = next((p for p in prefixes if message.content.startswith(p)), None)
                     if prefix is not None and ctx.view.skip_string(prefix):
                         ctx.invoked_with = ctx.view.get_word()
@@ -222,17 +138,10 @@ async def on_message(message):
                         f'Processing allowlisted bot-authored command from '
                         f'{message.author} (ID: {message.author.id}): {message.content[:100]}'
                     )
-                    # Escalation guard lives at the root: core.permissions.is_admin /
-                    # is_superadmin never grant the bot's own account privileges
-                    # (its Discord Administrator role would otherwise pass the
-                    # admin gate), so a self-invoked admin command fails closed.
                     await bot.invoke(ctx)
         return
     if isinstance(message.channel, discord.DMChannel):
         logger.info(f'Received DM from {message.author} (ID: {message.author.id}): {message.content}')
-        # Persist inbound DMs so read_dms can serve them back. Never let a
-        # storage failure swallow the message — logging and command
-        # processing must still happen.
         try:
             log_dm(message.author.id, row_from_message(message, message.author.id))
         except Exception as dm_log_error:
@@ -241,7 +150,6 @@ async def on_message(message):
 
 @bot.event
 async def on_command_error(ctx, error):
-    """Handle errors in text commands with enhanced logging."""
     await handle_command_error(bot, ctx, error)
 
 @bot.event
@@ -254,35 +162,22 @@ async def on_command_completion(ctx):
 
 @bot.tree.error
 async def on_app_command_error(interaction: discord.Interaction, error: Exception):
-    """Handle errors in slash commands with enhanced logging."""
     await handle_app_command_error(bot, interaction, error)
 
 @bot.event
 async def on_error(event, *args, **kwargs):
-    """Handle errors in events with enhanced logging."""
     await handle_event_error(bot, event, *args, **kwargs)
 
 if __name__ == "__main__":
-    # .env is DEPRECATED (#83) but still loaded when present, so existing
-    # deployments keep working untouched: load_dotenv only populates env vars
-    # that aren't already set, which leaves a real DISCORD_TOKEN env var (the
-    # panel/Docker/systemd contract) winning over a stale file.
     load_dotenv()
 
     try:
-        # Resolves env -> config -> interactive prompt -> exit-with-instructions,
-        # and runs the bot. See core/bootstrap.py for the full chain.
         bootstrap.run_bot(bot)
     except SystemExit:
         raise
     except Exception:
         logger.critical('Bot terminated unexpectedly', exc_info=True)
-        # Exit NONZERO. A crashed bot that reports success is the exact
-        # confusion #83 exists to remove: a panel host shows a green "stopped
-        # normally", and `./start.sh && echo ok` prints ok. (Previously this
-        # fell through to a 0 exit.)
         sys.exit(1)
     finally:
-        # Properly shutdown config system
         bot.config.shutdown()
         logger.info('Config system shutdown complete')

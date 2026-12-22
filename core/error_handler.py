@@ -1,9 +1,3 @@
-"""Central exception and command-activity reporting.
-
-Guild and global destinations are independent; both receive unexpected errors
-and command denials. Unknown commands are opt-in per destination. See
-docs/error-handling.md for suppression, routing, and the settings panel.
-"""
 import asyncio
 import logging
 import sys
@@ -19,7 +13,6 @@ from discord.ext import commands
 
 
 class ErrorCategory(Enum):
-    """Error categories for better organization and routing."""
     COMMAND_ERROR = "command_error"
     COMMAND_NOT_FOUND = "command_not_found"
     COMMAND_DENIED = "command_denied"
@@ -29,7 +22,6 @@ class ErrorCategory(Enum):
 
 
 class ErrorSeverity(Enum):
-    """Severity levels for error prioritization."""
     INFO = ("info", discord.Color.blue(), "ℹ️")
     WARNING = ("warning", discord.Color.gold(), "⚠️")
     ERROR = ("error", discord.Color.orange(), "❌")
@@ -41,25 +33,17 @@ class ErrorSeverity(Enum):
         self.emoji = emoji
 
 
-# Rate limiting storage: maps error_key to last_sent_time
-# Auto-purges entries older than rate limit to prevent unbounded growth
 _error_history: dict[str, datetime] = {}
 
-# Whitelist hooks: callables that take (ctx, error) and return True to suppress error logging
 _command_error_whitelist_hooks: list[Callable] = []
 
 
 def register_error_whitelist_hook(hook: Callable):
-    """
-    Register a hook to whitelist certain CommandNotFound errors.
-    Hook should take (ctx, error) and return True if error should be suppressed.
-    """
     if hook not in _command_error_whitelist_hooks:
         _command_error_whitelist_hooks.append(hook)
 
 
 def unregister_error_whitelist_hook(hook: Callable):
-    """Remove a previously registered whitelist hook."""
     if hook in _command_error_whitelist_hooks:
         _command_error_whitelist_hooks.remove(hook)
 
@@ -72,8 +56,6 @@ def _suppresses_command_not_found(bot, ctx, error) -> bool:
             if hook(ctx, error):
                 return True
         except Exception as hook_error:
-            # A failed suppression hook is itself an unexpected exception.
-            # Report it without passing through suppression again.
             bot.logger.exception("Command suppression hook failed")
             asyncio.create_task(log_error_to_discord(
                 bot, hook_error, "command_suppression_hook",
@@ -85,13 +67,6 @@ _default_rate_limit_minutes = 5
 
 
 def _should_send_error(error_key: str, rate_limit_minutes: int = None) -> bool:
-    """
-    Check if error should be sent based on rate limiting.
-    Auto-purges old entries from history.
-
-    Returns:
-        bool: True if error should be sent, False if still in cooldown
-    """
     if rate_limit_minutes is None:
         rate_limit_minutes = _default_rate_limit_minutes
 
@@ -117,7 +92,6 @@ def _should_send_error(error_key: str, rate_limit_minutes: int = None) -> bool:
 
 
 def _create_error_key(error: Exception, context: str, category: ErrorCategory, guild_id: Optional[int] = None) -> str:
-    """Create a unique key for error deduplication (per-guild)."""
     error_type = type(error).__name__
     error_msg = str(error)[:100]
     guild_part = f"{guild_id}" if guild_id else "dm"
@@ -125,16 +99,6 @@ def _create_error_key(error: Exception, context: str, category: ErrorCategory, g
 
 
 def _get_target_channel(bot, config: dict, category: ErrorCategory, severity: ErrorSeverity) -> Optional[int]:
-    """
-    Determine which channel should receive this error based on configuration.
-
-    Priority:
-    1. Category-specific channel
-    2. Severity-specific channel
-    3. Default channel
-
-    Returns None if config doesn't exist or has no default_channel (disabled state).
-    """
     if not config or not config.get("default_channel"):
         return None
     if (category == ErrorCategory.COMMAND_NOT_FOUND
@@ -145,8 +109,6 @@ def _get_target_channel(bot, config: dict, category: ErrorCategory, severity: Er
     if category.value in category_channels:
         return category_channels[category.value]
 
-    # Preserve existing command_error routes as the fallback for the new
-    # activity categories; a specific denial/not-found route wins above.
     if category in (ErrorCategory.COMMAND_NOT_FOUND, ErrorCategory.COMMAND_DENIED):
         if ErrorCategory.COMMAND_ERROR.value in category_channels:
             return category_channels[ErrorCategory.COMMAND_ERROR.value]
@@ -166,8 +128,6 @@ def _create_error_embed(
     extra_info: str = "",
     guild_name: Optional[str] = None
 ) -> discord.Embed:
-    """Create a rich embed for error logging."""
-
     embed = discord.Embed(
         title=f"{severity.emoji} " + {
             ErrorCategory.COMMAND_NOT_FOUND: "Command not found",
@@ -186,7 +146,6 @@ def _create_error_embed(
     embed.add_field(name="Error Type", value=f"`{type(error).__name__}`", inline=True)
     embed.add_field(name="Context", value=f"`{context[:1000]}`", inline=True)
 
-    # Add blank field for layout
     embed.add_field(name="\u200b", value="\u200b", inline=True)
 
     error_msg = str(error)
@@ -220,22 +179,6 @@ async def log_error_to_discord(
     guild_id: Optional[int] = None,
     actor_id: Optional[int] = None,
 ):
-    """
-    Log an error to Discord with enhanced categorization and routing.
-
-    Sends to BOTH guild channel (if configured) AND global channel (if configured).
-    This ensures superadmins always see all errors regardless of guild configs.
-
-    Args:
-        bot: The Discord bot instance
-        error: The exception that occurred
-        context: Context string (e.g., 'command_ping', 'event_message')
-        category: Error category for routing
-        severity: Severity level for prioritization
-        extra_info: Additional contextual information
-        guild_id: Guild ID for per-guild logging (optional)
-        actor_id: Keep distinct users' command activity out of each other's cooldown
-    """
     if not hasattr(bot, 'config'):
         return
 
@@ -266,7 +209,6 @@ async def log_error_to_discord(
             await channel.send(embed=embed)
             sent_channels.add(channel_id)
         except Exception:
-            # Permit a later attempt after a transient delivery failure.
             _error_history.pop(error_key, None)
             bot.logger.exception("Failed to send log to channel %s", channel_id)
 
@@ -325,12 +267,6 @@ def prefix_denial_message(ctx, error: Exception) -> str:
 
 
 def _is_expected_app_denial(error: Exception) -> bool:
-    """True for a slash refusal the user caused (gate / guild_only).
-
-    BotMissingPermissions is the bot's own Discord permission gap.
-    CommandOnCooldown subclasses CheckFailure in app_commands — it is
-    not a permission refusal and must not be acked as one.
-    """
     if isinstance(error, app_commands.NoPrivateMessage):
         return True
     if isinstance(error, (app_commands.BotMissingPermissions,
@@ -360,7 +296,6 @@ async def _ack_app_error(interaction, message: str) -> None:
 def _determine_severity(error: Exception) -> ErrorSeverity:
     if isinstance(error, commands.CommandNotFound):
         return ErrorSeverity.INFO
-    # A stale slash registration and a bot permission gap need operator action.
     if isinstance(error, (commands.BotMissingPermissions, app_commands.BotMissingPermissions,
                           commands.CommandInvokeError, app_commands.CommandInvokeError,
                           app_commands.CommandNotFound)):
@@ -381,7 +316,6 @@ def _command_info(ctx, *, slash: bool, denial: bool, error) -> tuple[str, str]:
             f"Command: {'/' if slash else getattr(ctx, 'prefix', '!')}{name}\n"
             f"Channel: {ctx.channel} (ID: {getattr(ctx.channel, 'id', 'unknown')})\n"
             f"{'Guild: ' + guild.name + f' (ID: {guild.id})' if guild else 'DM'}")
-    # Keep a source link for investigation without copying arbitrary message bodies.
     link = getattr(getattr(ctx, "message", None), "jump_url", None)
     if link:
         info += f"\nMessage: {link}"
@@ -410,7 +344,6 @@ async def _report_command_error(bot, ctx, error, *, slash: bool, denial: bool):
 
 
 async def handle_cog_load_failures(bot, failed_cogs):
-    """Report startup cog failures once Discord is connected."""
     if not failed_cogs:
         return
     try:
@@ -463,15 +396,6 @@ async def handle_app_command_error(bot, interaction, error: Exception):
 
 
 async def handle_event_error(bot, event: str, *args, **kwargs):
-    """
-    Handle errors from events with enhanced logging.
-
-    Args:
-        bot: The Discord bot instance
-        event: Event name
-        *args: Event arguments
-        **kwargs: Event keyword arguments
-    """
     bot.logger.exception(f'Unhandled exception in event {event}', exc_info=True)
 
     try:

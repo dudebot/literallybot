@@ -30,8 +30,6 @@ class Points(commands.Cog):
     @commands.guild_only()
     async def leaderboard(self, ctx, limit: int = 10):
         """Show the points leaderboard for this server."""
-        # Guild-only because the board walks ctx.guild.members. Points are
-        # stored per-user, not per-guild, so a DM has no membership to scope.
         if limit > 20:
             limit = 20
         elif limit < 1:

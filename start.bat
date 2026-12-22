@@ -1,10 +1,4 @@
 @echo off
-REM Start the bot on Windows: build the venv if it isn't there, install
-REM requirements when they've changed, run the bot. The bot itself handles the
-REM token -- it reads %DISCORD_TOKEN%, else its saved config, else prompts you.
-REM
-REM Kept deliberately dumb and readable: anyone should be able to see exactly
-REM what this does to their machine before running it.
 setlocal
 cd /d "%~dp0"
 
@@ -35,10 +29,6 @@ if errorlevel 1 (
   )
 )
 
-REM Reinstall only when requirements.txt is newer than the last successful
-REM install, so a normal start doesn't wait on pip. xcopy /d /l lists the
-REM source only when it is newer than the destination -- findstr then tells us
-REM whether anything was listed.
 set STAMP=venv\.requirements-stamp
 set NEEDINSTALL=0
 if not exist "%STAMP%" set NEEDINSTALL=1

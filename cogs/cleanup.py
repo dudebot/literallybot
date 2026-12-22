@@ -67,15 +67,6 @@ class Cleanup(commands.Cog):
 
     async def _run_cleanup(self, ctx, *, dry=False, target_author_ids=None,
                            gone_authors=False, reply_to_ids=None, reply_to_gone=False):
-        """Core cleanup engine. Scans all text channels and deletes matching messages.
-
-        Args:
-            dry: If True, only count and report — don't delete.
-            target_author_ids: Set of user IDs whose messages should be deleted.
-            gone_authors: If True, delete messages from any user no longer in the guild.
-            reply_to_ids: Set of user IDs — delete messages that reply to them.
-            reply_to_gone: If True, delete messages that reply to any user no longer in the guild.
-        """
         if ctx.guild is None:
             await ctx.send("This command must be used in a server.")
             return
@@ -89,7 +80,6 @@ class Cleanup(commands.Cog):
         target_author_ids = target_author_ids or set()
         reply_to_ids = reply_to_ids or set()
 
-        # Track which gone user IDs we discover
         discovered_gone_ids = set()
 
         total_found = 0
@@ -99,10 +89,9 @@ class Cleanup(commands.Cog):
 
         text_channels = [ch for ch in guild.channels if isinstance(ch, discord.TextChannel)]
         total_channels = len(text_channels)
-        last_status_update = 0.0  # monotonic timestamp of last edit
+        last_status_update = 0.0
 
         for i, channel in enumerate(text_channels, 1):
-            # Check bot has permissions in this channel
             perms = channel.permissions_for(guild.me)
             if not perms.read_message_history:
                 channel_results.append((channel.name, 0, 0, 0, "no read permission"))
@@ -111,7 +100,6 @@ class Cleanup(commands.Cog):
                 channel_results.append((channel.name, 0, 0, 0, "no manage_messages permission"))
                 continue
 
-            # Update status with 4-second cooldown (always update on last channel)
             now = time.monotonic()
             if i == total_channels or now - last_status_update >= 4.0:
                 try:
@@ -133,19 +121,16 @@ class Cleanup(commands.Cog):
                     should_delete = False
                     reason = None
 
-                    # Check 1: message is by a target author
                     if message.author.id in target_author_ids:
                         should_delete = True
                         reason = "author match"
 
-                    # Check 2: message is by someone who left
                     if not should_delete and gone_authors:
                         if message.author.id not in member_ids and not message.author.bot:
                             should_delete = True
                             reason = "gone author"
                             discovered_gone_ids.add(message.author.id)
 
-                    # Check 3: message replies to a target user
                     if not should_delete and message.reference and message.reference.resolved:
                         ref = message.reference.resolved
                         if isinstance(ref, discord.Message):
@@ -156,10 +141,6 @@ class Cleanup(commands.Cog):
                                 should_delete = True
                                 reason = "reply to gone user"
                                 discovered_gone_ids.add(ref.author.id)
-
-                    # An unresolved/deleted reference gives no author evidence.
-                    # Leave it alone: a missing original does not imply that its
-                    # author left, and may belong to a current member.
 
                     if should_delete:
                         ch_found += 1
@@ -172,14 +153,13 @@ class Cleanup(commands.Cog):
                 channel_results.append((channel.name, ch_found, 0, 0, f"error: {e}"))
                 continue
 
-            # Delete phase
             if not dry and to_delete:
                 for message, reason in to_delete:
                     try:
                         await message.delete()
                         ch_deleted += 1
                     except discord.NotFound:
-                        ch_deleted += 1  # Already gone, counts as success
+                        ch_deleted += 1
                     except (discord.Forbidden, discord.HTTPException) as e:
                         ch_failed += 1
                         self.logger.warning(
@@ -196,7 +176,6 @@ class Cleanup(commands.Cog):
                     note = f" (deleted {ch_deleted}, failed {ch_failed})"
                 channel_results.append((channel.name, ch_found, ch_deleted, ch_failed, note))
 
-        # Build summary
         lines = [f"**[{mode}] Cleanup complete.**\n"]
 
         if target_author_ids:
@@ -231,8 +210,6 @@ class Cleanup(commands.Cog):
 
         summary = "\n".join(lines)
 
-        # Split if too long for Discord (shared splitter — the blind slicing
-        # this replaces could cut mid-word/mid-line)
         if len(summary) <= 2000:
             await status.edit(content=summary)
         else:

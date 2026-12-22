@@ -1,61 +1,3 @@
-"""Decorator-based tool/ops registry wrapping atomic Discord actions.
-
-The "world pattern": one ops layer, many frontends. Every atomic Discord
-action (send a message, add a role, ...) is registered here exactly once,
-with typed parameters and behavioral descriptions. Frontends authorize
-access before calling the shared registry: the in-chat agent uses live
-/aisettings policy, while MCP uses its authenticated operator surface.
-The registry shares Discord resolution, confinement and result handling.
-
-Ops are self-describing: each op declares its parameters as typed
-`OpParam`s (Discord entities are ids on the wire — channel_id, message_id,
-user_id, role_id, guild_id — plain JSON types otherwise). From that single
-declaration the registry mechanically generates:
-
-- a JSON schema per op (`Op.to_json_schema()`), consumable by any
-  tool-calling frontend (MCP tool listing, pydantic-ai tool spec, ...);
-- id-based invocation (`registry.call_ids(op, ctx, **raw)`) with a shared
-  cache-then-fetch resolver (get_channel -> fetch_channel,
-  guild.get_member -> fetch_member, message via its channel) and guild
-  confinement — every id-resolved target must belong to an allowed guild;
-- a JSON-safe result shape (`Op.serialize_result(value)`) so every
-  frontend returns identical payloads for the same op.
-
-Object-based callers keep using `registry.call(...)` with live discord.py
-objects and pay no re-fetches; id-based frontends use `call_ids(...)`.
-
-Each op also carries the metadata frontends need to DERIVE their surfaces
-instead of hand-listing them: `scope` (GUILD/DM/GLOBAL — the in-guild agent
-universe is exactly the guild-scoped ops), `group` (which section a panel
-renders it under), and `origin` ('core' for the registrations below, 'cog'
-for ops a cog contributed). Origin is stamped by the registration PATH and
-is never a decorator argument, so a cog cannot claim to be core.
-
-There is deliberately no code-level "agent" subset flag. Frontends query
-the registry LIVE (`guild_agent_names()`, `ops(...)`, `grouped(...)`) rather
-than freezing a module-level tuple at import: cog ops arrive with their cogs
-during startup and leave at shutdown, and WHICH cogs load is a runtime config
-decision (`disabled_cogs`) — so an import-time snapshot is wrong before the
-bot has even finished booting.
-
-This module is frontend-agnostic on purpose: it does not import
-`discord.ext.commands`. Cogs are
-known only as opaque owner objects — a cog declares ops with the
-module-level `op(...)` decorator, and `bot.py` calls
-`registry.register_cog_ops(cog)` / `unregister_owner(cog)` around the
-discord.py cog lifecycle. It only knows how to run an op against an
-`OpContext`.
-
-OpContext mirrors the invoking actor and guild. Tool access is configured
-by the frontend rather than declared as a fixed permission floor.
-
-Frontends: core/mcp_server.py (MCP) and core/agent_loop.py (in-bot agent
-loop) both generate their tool surfaces from this registry.
-
-`python3 -m core.ops` prints the offline JSON schemas for every registered
-op (no bot, no Discord connection). The registry's invariants are covered
-by tests/test_ops_registry.py.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -73,20 +15,12 @@ from core.dm_log import list_dm_users, load_dms, log_dm, row_from_message
 from core.permissions import is_admin
 from core.messages import sanitize_outbound_text
 
-# Most keywords one search_history call runs (one index query each).
 SEARCH_TERMS_MAX = 8
-# One page of Discord's search index. With contains_any each term gets its
-# own count plus a few examples instead of a full page per keyword.
 SEARCH_LIMIT_DEFAULT = 25
 SEARCH_LIMIT_PER_TERM = 5
 
-# Shared history-scan cap: search_history never scans more than this many
-# messages regardless of the requested limit (silently clamped, matching
-# the original MCP frontend's behavior).
 HISTORY_LIMIT_MAX = 200
 
-# Discord upload hard cap (bytes). Free-tier bots are fine under 10MB for
-# typical image drops; reject above 25MB so we fail closed before the API.
 ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024
 ATTACHMENT_EXTENSIONS = frozenset({
     ".gif", ".png", ".jpg", ".jpeg", ".webp", ".mp4", ".webm",
@@ -95,116 +29,55 @@ ATTACHMENT_EXTENSIONS = frozenset({
 
 
 class OpScope(str, Enum):
-    """WHERE an op acts, which is what makes a frontend's op universe
-    derivable instead of hand-listed.
-
-    GUILD  — acts on/inside a guild (channels, members, roles, emoji). The
-             in-guild agent surface is exactly this set, queried LIVE.
-    DM     — acts on a one-to-one DM conversation; no guild involved.
-    GLOBAL — acts on the bot itself across guilds (e.g. list_guilds).
-    """
     GUILD = "guild"
     DM = "dm"
     GLOBAL = "global"
-    SELF = "self"  # invoker-only data; never exposed through MCP
+    SELF = "self"
 
 
-# Op groups: a stable kebab-case id -> human display label. The id is what
-# code and (eventually) stored config speak; the label is presentation only,
-# so relabeling never breaks a lookup. Frontends render one select/section
-# per group, so each group must stay under Discord's 25-option select cap.
 OP_GROUPS: Dict[str, str] = {
     "messaging": "Messaging",
-    # Thread-family ops live in their own group, NOT "messaging": each group
-    # must fit one 25-option Discord select (see
-    # test_each_group_fits_in_one_select), and messaging is the group closest
-    # to that cap — the thread ops would have pushed it over.
     "threads": "Threads",
     "roles": "Roles",
-    # Stickers joined this group in the 2026-08 expressive-domain pass —
-    # relabeled rather than minting a new group id (labels are presentation
-    # only; the id is what code and stored config speak).
     "emojis": "Emojis & stickers",
     "guild-info": "Guild info",
-    # Member-state writes (nickname, timeout) live apart from "roles" and
-    # "guild-info": the reads stay browsable in guild-info, while this group
-    # collects the member-moderation write surface.
     "members": "Members",
-    # Moderation reads (ban list, automod rules). The ban/kick/prune WRITES
-    # live in the destructive "members" surface below.
     "moderation": "Moderation",
-    # Voice-state reads and the reversible client-parity voice writes
-    # (move/disconnect/server-mute/deafen/stage suppress) from the 2026-08
-    # voice-domain pass. Bot voice PRESENCE (connect/play audio) is out of
-    # scope — a stateful gateway session, not an atomic op.
     "voice": "Voice",
-    # Guild scheduled events (2026-08 voice-domain pass). Delete/cancel lives
-    # in the destructive surface
-    # (delete_scheduled_event) — it destroys the accrued RSVP list.
     "events": "Scheduled events",
-    # Invite lifecycle (2026-08 expressive-domain pass): list/create/
-    # revoke. Webhook CRUD + execute live in the separate "webhooks"
-    # group below — a webhook URL is a persistent unauthenticated posting
-    # credential.
     "invites": "Invites",
-    # Destructive/privileged surfaces. Each fills the deliberately-omitted destructive half of a domain
-    # above, kept in its own group so a server admin sees the blast radius
-    # grouped rather than mixed into the reversible reads/writes.
-    "channels": "Channels",             # channel create/delete/clone/move + overwrite writes
-    "message-mod": "Message moderation",  # bulk delete/purge/publish/tts/sticker/reaction moderation
-    "webhooks": "Webhooks",             # webhook CRUD + execute (impersonation surface)
-    "automod": "AutoMod",               # automod rule create/edit/delete
+    "channels": "Channels",
+    "message-mod": "Message moderation",
+    "webhooks": "Webhooks",
+    "automod": "AutoMod",
     "dm": "Direct messages",
     "guild": "Guild",
-    # Shared by core webhook primitives AND the danbooru cog. The id stays
-    # here because core ops use it; the cog's group_label matches.
     "integrations": "Integrations",
 }
-# Cog and util ops declare their own group id (+ optional group_label) on
-# `@op`. The live registry learns those groups at registration; they are
-# NOT listed here. This dict is the catalog of CORE primitive groups only
-# — a fork cog must never need a line in this file.
 
-# Where an op came from. Assigned by the REGISTRATION PATH, never accepted
-# as a decorator argument — a cog cannot claim to be core.
 ORIGIN_CORE = "core"
 ORIGIN_COG = "cog"
 
 
 class ParamKind(str, Enum):
-    """What an op parameter IS, driving both schema generation and id
-    resolution. Discord entities travel as ids on the wire and are resolved
-    to live objects before the op impl runs; scalars pass through."""
-    CHANNEL = "channel"    # wire: channel_id (str) -> discord channel object
-    CHANNEL_LIST = "channel_list"  # wire: channel_ids (str array) -> list of channels
-    STRING_LIST = "string_list"    # wire: <name> (str array) -> list of strings
-    MESSAGE = "message"    # wire: channel_id + message_id (str) -> discord.Message
-    MEMBER = "member"      # wire: user_id (str) -> discord.Member (of ctx.guild)
-    USER = "user"          # wire: user_id (str) -> discord.User (guild-independent)
-    ROLE = "role"          # wire: role_id (str) -> discord.Role (of ctx.guild)
-    GUILD = "guild"        # wire: guild_id (str) -> discord.Guild
+    CHANNEL = "channel"
+    CHANNEL_LIST = "channel_list"
+    STRING_LIST = "string_list"
+    MESSAGE = "message"
+    MEMBER = "member"
+    USER = "user"
+    ROLE = "role"
+    GUILD = "guild"
     STRING = "string"
     INTEGER = "integer"
-    SNOWFLAKE = "snowflake"  # a Discord id used as a scalar (filter/reference),
-                             # NOT resolved to an object; wire type is string
-                             # for the same 2**53 reason as entity ids.
+    SNOWFLAKE = "snowflake"
     BOOLEAN = "boolean"
-    INTERNAL = "internal"  # never on the wire; frontends may pass a live object
-    SELF_USER = "self_user"  # wire: user_id (str, optional) -> the invoker when
-                             # omitted; another member only for an admin in
-                             # the same guild, never in a DM. SELF ops only.
+    INTERNAL = "internal"
+    SELF_USER = "self_user"
 
 
-# Discord snowflakes are 64-bit and routinely exceed 2**53, the largest
-# integer a JSON/JavaScript double represents exactly. Declared as "integer"
-# they silently round in transit (1208839321801465886 -> ...900) and resolve
-# to the wrong entity or fail outright, so they travel as decimal STRINGS.
-# Every consumer already funnels ids through _as_int(), which accepts both —
-# do not "simplify" this back to "integer". Genuine scalar ints (limit,
-# position) stay ParamKind.INTEGER: they're small and unaffected.
 _SNOWFLAKE_JSON_TYPE = "string"
 
-# JSON-schema type for each scalar kind.
 _SCALAR_JSON_TYPES = {
     ParamKind.STRING: "string",
     ParamKind.INTEGER: "integer",
@@ -212,8 +85,6 @@ _SCALAR_JSON_TYPES = {
     ParamKind.BOOLEAN: "boolean",
 }
 
-# Wire name for each entity kind (MESSAGE also implies channel_id; see
-# Op.wire_params()).
 _ENTITY_WIRE_NAMES = {
     ParamKind.CHANNEL: "channel_id",
     ParamKind.MESSAGE: "message_id",
@@ -227,13 +98,6 @@ _ENTITY_WIRE_NAMES = {
 
 @dataclass(frozen=True)
 class OpParam:
-    """Typed declaration of one op parameter.
-
-    `name` is the impl-side keyword (what the `async def impl(ctx, ...)`
-    receives); the wire-side name is derived from `kind` for Discord
-    entities (channel_id/message_id/user_id/role_id/guild_id) and equals
-    `name` for scalars. `minimum`/`maximum` clamp integer values silently.
-    """
     name: str
     kind: ParamKind
     description: str = ""
@@ -241,14 +105,11 @@ class OpParam:
     default: Any = None
     minimum: Optional[int] = None
     maximum: Optional[int] = None
-    # The value is a path on the bot's host. The chat agent only accepts
-    # paths inside the bot's own media folders (see chat_host_path_error).
     host_path: bool = False
 
 
 @dataclass
 class WireParam:
-    """One generated wire-level (JSON) parameter."""
     name: str
     json_type: str
     description: str
@@ -259,28 +120,15 @@ class WireParam:
 
 
 class ResolutionError(RuntimeError):
-    """An id-based call could not be resolved to live Discord objects
-    (missing/unknown id, bad value, or a target outside the allowed
-    guilds). Frontends surface this as a tool error, not a crash."""
+    pass
 
 
 class GuildNotAllowedError(ResolutionError):
-    """The resolved target violates the caller's guild confinement (a
-    frontend-supplied allowed_guild_ids set), or is a guild-less DM target
-    on an id-based call."""
+    pass
 
 
 @dataclass
 class OpContext:
-    """Minimal actor/target context an op needs to run.
-
-    Duck-types the subset of `discord.ext.commands.Context` that
-    `core.permissions.is_admin` / `is_superadmin` and the op implementations
-    below actually touch: `.bot` (with `.config`), `.author`, and
-    `.guild`. A real `commands.Context` satisfies this directly —
-    pass it straight through. A non-cog frontend (agent loop, MCP server)
-    builds one of these from whatever ids/objects it has on hand.
-    """
     bot: Any
     author: Any
     guild: Optional[Any] = None
@@ -288,25 +136,13 @@ class OpContext:
 
 @dataclass
 class OpResult:
-    """Uniform result shape every op returns — frontends branch on `.ok`
-    rather than catching exceptions. Target validation and Discord API
-    failures use the same result shape."""
     ok: bool
     value: Any = None
     error: Optional[str] = None
 
 
-# ---------------------------------------------------------------------------
-# Shared resolvers: cache-then-fetch, with guild confinement. Lifted out of
-# core/mcp_server.py so every id-based frontend resolves identically.
-# ---------------------------------------------------------------------------
-
 def check_guild_allowed(guild: Any, allowed_guild_ids: Optional[frozenset],
                         what: str) -> None:
-    """Guild confinement is CALLER policy: `allowed_guild_ids=None` means no
-    confinement — the target may live in any guild the bot is in (the MCP
-    frontend: primitives, access control upstream). A frozenset confines to
-    those guilds (the in-bot agent loop passes exactly {ctx.guild.id})."""
     if guild is None:
         raise GuildNotAllowedError(
             f"{what} has no guild (DMs are not allowed through id-based calls)."
@@ -324,7 +160,7 @@ async def resolve_channel(bot: Any, channel_id: int,
     if channel is None:
         try:
             channel = await bot.fetch_channel(channel_id)
-        except Exception as exc:  # noqa: BLE001 - surfaced to the caller as a tool error
+        except Exception as exc:
             raise ResolutionError(f"Could not resolve channel {channel_id}: {exc}") from exc
     check_guild_allowed(getattr(channel, "guild", None), allowed_guild_ids,
                         f"Channel {channel_id}")
@@ -334,7 +170,7 @@ async def resolve_channel(bot: Any, channel_id: int,
 async def fetch_message_in(channel: Any, message_id: int) -> Any:
     try:
         return await channel.fetch_message(message_id)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise ResolutionError(
             f"Could not resolve message {message_id} in channel "
             f"{getattr(channel, 'id', '?')}: {exc}"
@@ -342,15 +178,11 @@ async def fetch_message_in(channel: Any, message_id: int) -> Any:
 
 
 async def resolve_user(bot: Any, user_id: int) -> Any:
-    """Resolve a user id to a discord.User, guild-independent (cache then
-    GET /users/{user_id}). Used by the DM ops: DMs are user-keyed at the
-    API level, and Discord itself refuses bot DMs to users who share no
-    guild — no membership pre-check needed here."""
     user = bot.get_user(user_id)
     if user is None:
         try:
             user = await bot.fetch_user(user_id)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise ResolutionError(
                 f"Could not resolve user {user_id}: {exc}") from exc
     return user
@@ -361,7 +193,7 @@ async def resolve_member(guild: Any, user_id: int) -> Any:
     if member is None:
         try:
             member = await guild.fetch_member(user_id)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise ResolutionError(
                 f"Could not resolve member {user_id} in guild {guild.id}: {exc}"
             ) from exc
@@ -369,9 +201,6 @@ async def resolve_member(guild: Any, user_id: int) -> Any:
 
 
 async def resolve_self_user(ctx: Any, value: Any) -> Any:
-    """SELF_USER target: the invoker when omitted. Naming someone else needs
-    an admin invoker and a member of the current guild; in a DM it is always
-    the invoker."""
     author = ctx.author
     if value is None:
         return author
@@ -405,10 +234,6 @@ def resolve_guild(bot: Any, guild_id: int,
 async def resolve_context_guild(bot: Any, raw: Dict[str, Any],
                                 allowed_guild_ids: Optional[frozenset],
                                 ) -> Optional[Any]:
-    """Resolve the guild an id-based call targets, from its raw wire params,
-    BEFORE building an OpContext (frontends that construct their actor from
-    the target guild — e.g. the MCP server — need this first). Returns None
-    for ops with no guild-bound target (e.g. list_guilds)."""
     if raw.get("channel_id") is not None:
         channel = await resolve_channel(bot, _as_int(raw["channel_id"], "channel_id"),
                                         allowed_guild_ids)
@@ -431,16 +256,7 @@ def _as_int(value: Any, wire_name: str) -> int:
         raise ResolutionError(f"Parameter '{wire_name}' must be an integer id, got {value!r}.") from exc
 
 
-# ---------------------------------------------------------------------------
-# Shared result serializers — one JSON shape per Discord object, used by
-# every frontend so identical ops return identical payloads.
-# ---------------------------------------------------------------------------
-
 def serialize_embed(embed: Any) -> Dict[str, Any]:
-    """JSON shape for one Discord embed, from a discord.py Embed OR the
-    raw dict the search-index HTTP path returns. Title/description/fields
-    are the body — #log (and most bot status posts) have empty `content`
-    and live entirely in embeds."""
     if isinstance(embed, dict):
         footer = embed.get("footer") or {}
         author = embed.get("author") or {}
@@ -495,12 +311,6 @@ def serialize_message(message: Any) -> Dict[str, Any]:
 
 
 def _message_search_text(message: Any) -> str:
-    """Content plus embed title/description/fields/footer.
-
-    Discord's search index matches text inside embeds. The fallback scan
-    used to search `content` only, so an embed-only channel (#log) was
-    invisible to `contains` whenever the index was cold.
-    """
     parts = [getattr(message, "content", None) or ""]
     for e in serialize_embeds(getattr(message, "embeds", None)):
         parts.append(e.get("title") or "")
@@ -520,47 +330,20 @@ class Op:
     impl: Callable[..., Any]
     params: List[OpParam] = field(default_factory=list)
     serialize: Optional[Callable[[Any], Dict[str, Any]]] = None
-    # WHERE this op acts. The in-guild agent universe is derived from this
-    # (scope == GUILD), queried live — there is deliberately NO code-level
-    # "agent" subset flag, because every such flag drifted from the surface
-    # it claimed to describe.
     scope: OpScope = OpScope.GUILD
-    # Which group this op renders under in a frontend's grouped listing.
-    # Core primitives use an OP_GROUPS key; cog ops pass any kebab-case
-    # id and an optional group_label (the registry learns the label live).
     group: str = "messaging"
     group_label: Optional[str] = None
-    # 'core' for ops registered inline in this module, 'cog' for ops a cog
-    # contributed via register_cog_ops. Stamped by the registration path,
-    # never passed in by the op author.
     origin: str = ORIGIN_CORE
-    # The cog instance that owns a 'cog'-origin op, so unregister_owner can
-    # remove exactly that cog's batch on unload. None for core ops.
     owner: Any = None
-    # Usage guidance for the in-bot agent loop, appended to `description` in
-    # the tool definition it sends (core/agent_loop.py), so it travels with
-    # the tool and only reaches the model when the tool is offered. MCP
-    # clients get `description` alone: guidance speaks to the chat agent.
     agent_guidance: Optional[str] = None
     sequential: bool = False
-    # Settings-panel hint only: opening this op to Everyone lets any member
-    # spend the bot's permissions to gain access or do lasting damage, so
-    # the panel asks the admin to confirm. Never sent to the model and never
-    # checked at call time: the operator's saved choice is the authority.
     confirm_everyone: bool = False
 
     @property
     def user_tool(self) -> bool:
-        """Acts on one person's stored record (declares a SELF_USER param).
-        Frontends list these as User tools, apart from Guild tools."""
         return any(p.kind == ParamKind.SELF_USER for p in self.params)
 
     def default_gate(self) -> str:
-        """The Off/Admin/Everyone default for this op's agent exposure.
-
-        Always off: an op the super-admin has whitelisted still does not
-        reach a guild's members until a guild admin picks Admin or Everyone
-        in /aisettings. Declarations do not grant access."""
         return "off"
 
     async def __call__(self, ctx: OpContext, **kwargs) -> OpResult:
@@ -583,16 +366,13 @@ class Op:
                 if not await _actor_can_access_private_thread(ctx, channel):
                     return OpResult(ok=False, error="Actor cannot access this private thread.")
         try:
-            # MESSAGE params are resolved using the bot's credentials; every
-            # read or action derived from that message requires actor history
-            # access, including reactions, polls and forwarding.
             for param in self.params:
                 if param.kind == ParamKind.MESSAGE:
                     message = kwargs.get(param.name)
                     if message is not None:
                         _require_actor_history_perm(ctx, message.channel)
             value = await self.impl(ctx, **kwargs)
-        except Exception as exc:  # noqa: BLE001 - ops surface failure, not raise
+        except Exception as exc:
             return OpResult(ok=False, error=f"{type(exc).__name__}: {exc}")
         return OpResult(ok=True, value=value)
 
@@ -605,12 +385,7 @@ class Op:
             return "Unexpected SELF parameters."
         return None
 
-    # -- schema generation ------------------------------------------------
-
     def wire_params(self) -> List[WireParam]:
-        """Expand the typed param declarations into flat wire-level (JSON)
-        parameters. MESSAGE params imply a channel_id; if the op also
-        declares a CHANNEL param the two share one channel_id."""
         wire: List[WireParam] = []
         seen = set()
 
@@ -651,12 +426,6 @@ class Op:
         return wire
 
     def to_json_schema(self, *, in_guild: bool = False) -> Dict[str, Any]:
-        """JSON schema for this op's wire params — the mechanical source of
-        both MCP tool schemas and pydantic-ai tool signatures.
-
-        `in_guild` is for a frontend confined to one guild (the chat agent):
-        `guild_id` is left out, since only the current guild is valid there
-        and resolution falls back to it."""
         properties: Dict[str, Any] = {}
         required: List[str] = []
         for wp in self.wire_params():
@@ -664,11 +433,6 @@ class Op:
                 continue
             prop: Dict[str, Any] = {"type": wp.json_type}
             if wp.json_type == "array":
-                # Both array wire kinds (CHANNEL_LIST snowflake ids, plain
-                # STRING_LIST) carry string items, so one items type serves —
-                # and core/mcp_server.py's _JSON_TYPE_TO_PY "array" -> List[str]
-                # stays a single mapping. An array kind with NON-string items
-                # must grow an items-type facet on WireParam.
                 prop["items"] = {"type": "string"}
             if wp.description:
                 prop["description"] = wp.description
@@ -688,22 +452,14 @@ class Op:
             "additionalProperties": False,
         }
 
-    # -- id resolution ----------------------------------------------------
-
     async def resolve_kwargs(self, bot: Any, guild: Optional[Any], raw: Dict[str, Any],
                              allowed_guild_ids: Optional[frozenset]) -> Dict[str, Any]:
-        """Resolve raw wire params (ids + scalars) into impl kwargs.
-        Raises ResolutionError on any missing/unknown/out-of-guild target."""
         raw = dict(raw)
         kwargs: Dict[str, Any] = {}
         resolved_channel: Any = None
 
-        # Consume in declaration order so CHANNEL resolves before MESSAGE.
         for p in self.params:
             if p.kind == ParamKind.INTERNAL:
-                # Live objects only, from in-process callers of `call`. An
-                # id-based frontend never supplies one: left in `raw`, it is
-                # rejected below as an unexpected parameter.
                 continue
 
             if p.kind == ParamKind.CHANNEL:
@@ -769,7 +525,6 @@ class Op:
                 kwargs[p.name] = await resolve_member(guild, _as_int(user_id, "user_id"))
 
             elif p.kind == ParamKind.SELF_USER:
-                # Op.__call__ applies the invoker/admin rule on both paths.
                 user_id = raw.pop("user_id", None)
                 kwargs[p.name] = None if user_id is None else _as_int(user_id, "user_id")
 
@@ -795,19 +550,14 @@ class Op:
             elif p.kind == ParamKind.GUILD:
                 guild_id = raw.pop("guild_id", None)
                 if guild_id is None:
-                    # A frontend confined to one guild need not name it.
                     if p.required and guild is None:
                         raise ResolutionError(f"Missing required parameter 'guild_id' for op '{self.name}'.")
                     kwargs[p.name] = guild if p.required else None
                     continue
                 kwargs[p.name] = resolve_guild(bot, _as_int(guild_id, "guild_id"), allowed_guild_ids)
-                # An explicit guild_id also becomes the resolution context
-                # for MEMBER/ROLE params declared after it — the API calls
-                # behind those ops are guild-keyed, so the wire guild wins
-                # over any ambient ctx.guild.
                 guild = kwargs[p.name]
 
-            else:  # scalar
+            else:
                 if p.name not in raw:
                     if p.required and p.default is None:
                         raise ResolutionError(f"Missing required parameter '{p.name}' for op '{self.name}'.")
@@ -818,11 +568,6 @@ class Op:
                 if value is None:
                     continue
                 if p.kind in (ParamKind.INTEGER, ParamKind.SNOWFLAKE):
-                    # SNOWFLAKE arrives as a decimal string (see
-                    # _SNOWFLAKE_JSON_TYPE); both become real ints here, so
-                    # op impls receive an int either way and never have to
-                    # remember to coerce their own id scalars. Clamping
-                    # applies to INTEGER only — ids have no meaningful range.
                     value = _as_int(value, p.name)
                     if p.kind == ParamKind.INTEGER:
                         if p.minimum is not None:
@@ -838,38 +583,22 @@ class Op:
             )
         return kwargs
 
-    # -- result serialization ----------------------------------------------
-
     def serialize_result(self, value: Any) -> Dict[str, Any]:
-        """JSON-safe payload for an op's return value; identical across
-        frontends. Ops without a registered serializer pass a dict through
-        unchanged and return {} for anything else (void actions)."""
         if self.serialize is None:
             return value if isinstance(value, dict) else {}
         return self.serialize(value)
 
     def result_payload(self, result: OpResult) -> Dict[str, Any]:
-        """The uniform {"ok": ...} wire envelope every tool-calling frontend
-        returns for this op — one place, so payload shape can't drift."""
         if not result.ok:
             return {"ok": False, "error": result.error}
         return {"ok": True, **self.serialize_result(result.value)}
 
 
 def _check_channel_visibility(ctx: OpContext, kwargs: Dict[str, Any]) -> "tuple[bool, Optional[str]]":
-    """When the actor is a real guild Member, refuse ops whose resolved target
-    channel the actor cannot read — otherwise the bot (which sees more channels
-    than any single user) would leak history/members/presence from channels the
-    caller can't see, or post into them. A bare id-holder actor (MCP fallback)
-    has no reliable permissions to check and is governed by the frontend's own
-    trust boundary (the documented localhost accepted-risk), so it is skipped.
-    """
     actor = getattr(ctx, "author", None)
-    # Only real Members carry channel-level permissions_for; skip otherwise.
     if actor is None or not hasattr(actor, "guild_permissions"):
         return True, None
     for value in kwargs.values():
-        # CHANNEL_LIST params resolve to lists — gate every element.
         items = value if isinstance(value, (list, tuple)) else [value]
         for item in items:
             channel = item if _is_guild_channel(item) else getattr(item, "channel", None)
@@ -877,7 +606,7 @@ def _check_channel_visibility(ctx: OpContext, kwargs: Dict[str, Any]) -> "tuple[
                 continue
             try:
                 perms = channel.permissions_for(actor)
-            except Exception:  # noqa: BLE001 - unverifiable visibility fails closed
+            except Exception:
                 return False, f"Could not verify actor access to channel {getattr(channel, 'id', '?')}."
             if not getattr(perms, "read_messages", True):
                 return False, f"Actor cannot access channel {getattr(channel, 'id', '?')}."
@@ -885,11 +614,6 @@ def _check_channel_visibility(ctx: OpContext, kwargs: Dict[str, Any]) -> "tuple[
 
 
 async def _actor_can_access_private_thread(ctx: OpContext, channel: Any) -> bool:
-    """Thread permissions inherit the parent; private membership is separate.
-
-    Do not trust the thread member cache: it may be incomplete or stale.
-    Bare MCP actors retain the frontend's documented operator policy.
-    """
     actor = getattr(ctx, "author", None)
     if (actor is None or not hasattr(actor, "guild_permissions")
             or not isinstance(channel, discord.Thread) or not channel.is_private()):
@@ -907,25 +631,15 @@ async def _actor_can_access_private_thread(ctx: OpContext, channel: Any) -> bool
 
 
 def _is_guild_channel(value: Any) -> bool:
-    """True for a resolved Discord guild channel/thread (has permissions_for
-    and a guild), distinguishing it from messages/members/roles."""
     return (
         hasattr(value, "permissions_for")
         and hasattr(value, "guild")
-        and not hasattr(value, "content")  # exclude Message
+        and not hasattr(value, "content")
     )
 
 
 @dataclass(frozen=True)
 class OpSpec:
-    """An op declaration attached to a cog method by the module-level
-    `op(...)` decorator, waiting to be registered.
-
-    Deliberately inert: attaching a spec at import time must NOT touch the
-    registry, or a module import would leak ops that no live cog backs (and
-    a re-import would collide with itself). Registration happens per cog
-    INSTANCE in `register_cog_ops`, and is undone in `unregister_owner`.
-    """
     name: str
     description: str
     params: Tuple[OpParam, ...] = ()
@@ -938,9 +652,6 @@ class OpSpec:
     confirm_everyone: bool = False
 
 
-# Attribute an OpSpec rides on. Mirrors how discord.py's CogMeta finds
-# commands: decorate the method, let the cog machinery collect them on the
-# instance.
 OP_SPEC_ATTR = "__op_spec__"
 
 
@@ -953,20 +664,6 @@ def op(name: str, description: str, *,
        group_label: Optional[str] = None,
        sequential: bool = False,
        confirm_everyone: bool = False):
-    """Declare a function as an op, WITHOUT registering it.
-
-    Used only on owning cog methods, registered in add_cog. Shared service
-    functions remain ordinary Python functions. The spec is inert at import.
-
-        class MyCog(commands.Cog):
-            @op("do_thing", "Does the thing.")
-            async def do_thing(self, ctx, ...): ...
-
-    The spec is attached to the function; `registry.register_cog_ops(cog)`
-    (called from LiterallyBot.add_cog) registers the whole batch against the
-    live cog instance, and `registry.unregister_owner(cog)` removes it on
-    unload. There is no `origin` parameter — this path always stamps 'cog'.
-    """
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
         if not inspect.iscoroutinefunction(func):
             raise TypeError(f"Op '{name}' implementation must be an async function.")
@@ -991,8 +688,6 @@ def _build_op(*, name: str, description: str,
               origin: str, owner: Any,
               group_label: Optional[str] = None, sequential: bool = False,
               confirm_everyone: bool = False) -> Op:
-    """Validate and construct an Op. Shared by both registration paths so a
-    cog op and a core op are held to exactly the same rules."""
     if not inspect.iscoroutinefunction(impl):
         raise TypeError(f"Op '{name}' implementation must be an async function.")
     if not isinstance(scope, OpScope):
@@ -1006,11 +701,6 @@ def _build_op(*, name: str, description: str,
                          f"parameter, and only on a SELF op.")
     if not group or not isinstance(group, str):
         raise ValueError(f"Op '{name}' must declare a non-empty group id.")
-    # Wire names collapse per kind (MEMBER and USER both user_id). Two
-    # params that share a wire name would silently drop the second in
-    # wire_params(); CHANNEL + MESSAGE sharing channel_id is the one
-    # legal overlap. A second id of the same wire name must travel as a
-    # SNOWFLAKE (see forward_message).
     def _wire_names_for(kind: ParamKind):
         if kind == ParamKind.MESSAGE:
             return ("channel_id", "message_id")
@@ -1054,20 +744,11 @@ def _build_op(*, name: str, description: str,
 
 
 class OpsRegistry:
-    """Registry of ops, shared by any frontend (in-bot agent loop, MCP
-    server, ...). Import the module-level `registry` instance below rather
-    than constructing your own, unless you're writing an isolated test."""
-
     def __init__(self):
         self._ops: Dict[str, Op] = {}
-        # gid -> label for groups that are NOT in OP_GROUPS (cog ops).
-        # Stamped at registration, pruned when the last op in that group
-        # unregisters. Core primitive groups stay in OP_GROUPS.
         self._extra_groups: Dict[str, str] = {}
 
     def label_for(self, gid: str) -> str:
-        """Display label for a group id: core catalog, then live cog
-        labels, then the raw id."""
         return OP_GROUPS.get(gid) or self._extra_groups.get(gid) or gid
 
     def _note_group(self, gid: str, label: Optional[str]) -> None:
@@ -1090,14 +771,6 @@ class OpsRegistry:
            scope: OpScope = OpScope.GUILD,
            group: str = "messaging", sequential: bool = False,
            confirm_everyone: bool = False):
-        """Decorator: `@registry.op("name", "...")`
-        registers an `async def impl(ctx, **kwargs)` under `name`.
-
-        This is the CORE registration path — ops registered through it are
-        stamped origin='core'. Cog-provided ops go through the module-level
-        `op(...)` decorator plus `register_cog_ops`, which stamps 'cog'.
-        Origin is never a decorator argument on either path.
-        """
         def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
             self._insert(_build_op(
                 name=name, description=description,
@@ -1110,8 +783,6 @@ class OpsRegistry:
         return decorator
 
     def _insert(self, op: Op) -> None:
-        """Add a fully-built Op, refusing a duplicate name. The single
-        mutation point for both registration paths."""
         if op.name in self._ops:
             raise ValueError(f"Op '{op.name}' is already registered.")
         self._ops[op.name] = op
@@ -1120,9 +791,6 @@ class OpsRegistry:
         return self._ops.get(name)
 
     def require(self, name: str) -> Op:
-        """Get an op or raise — for frontends generating their tool surface
-        from a static op-name list, where a miss means registry drift and
-        should fail loudly at build time."""
         op = self._ops.get(name)
         if op is None:
             raise ValueError(f"Op '{name}' not found in the ops registry.")
@@ -1131,17 +799,9 @@ class OpsRegistry:
     def names(self) -> List[str]:
         return list(self._ops.keys())
 
-    # -- live queries -------------------------------------------------------
-    #
-    # Every one of these reads self._ops at CALL time. Frontends must query
-    # them per use and must not freeze the result into a module-level tuple:
-    # cog ops appear as their cogs load during startup, so an import-time
-    # snapshot is wrong before the bot has finished booting.
-
     def ops(self, *, scope: Optional[OpScope] = None,
             origin: Optional[str] = None,
             group: Optional[str] = None) -> List[Op]:
-        """Live, filtered view of registered ops, in registration order."""
         return [
             op for op in self._ops.values()
             if (scope is None or op.scope == scope)
@@ -1152,29 +812,15 @@ class OpsRegistry:
     def op_names(self, *, scope: Optional[OpScope] = None,
                  origin: Optional[str] = None,
                  group: Optional[str] = None) -> List[str]:
-        """Names of the ops `ops()` would return, same filters."""
         return [op.name for op in self.ops(scope=scope, origin=origin,
                                            group=group)]
 
     def guild_agent_names(self) -> List[str]:
-        """The in-guild agent tool UNIVERSE: every registered guild-scoped
-        op, queried live.
-
-        This replaces the former `agent=True` flag. The doctrine is that
-        there is no code-level op subset — an op is available to the
-        guild-confined agent loop exactly when it acts on a guild, and
-        WHICH of those a given guild enables is config (the global
-        `agent_ops_whitelist` x the per-guild `agent_ops_gate`, see
-        core/agent_gate.py), not a constant in this file."""
         return self.op_names(scope=OpScope.GUILD)
 
     def grouped(self, *, scope: Optional[OpScope] = None,
                 origin: Optional[str] = None,
                 ) -> List[Tuple[str, str, List[Op]]]:
-        """Live listing partitioned by group, as (group_id, label, ops).
-
-        Ordered by OP_GROUPS (core primitives) then alphabetically for
-        cog groups learned at registration. Empty groups are omitted."""
         selected = self.ops(scope=scope, origin=origin)
         order = list(OP_GROUPS)
         seen: List[str] = []
@@ -1189,26 +835,9 @@ class OpsRegistry:
             for gid in seen
         ]
 
-    # -- cog op lifecycle ---------------------------------------------------
-
     def register_cog_ops(self, cog: Any) -> List[str]:
-        """Register every `@op(...)`-decorated method of a cog instance,
-        ALL-OR-NONE.
-
-        The whole batch is built and checked for duplicates (against the
-        registry AND within the batch itself) BEFORE anything is inserted,
-        so a cog with one bad op registers zero ops rather than half of
-        them — a half-registered cog is unremovable by name and leaves the
-        agent surface lying about what actually works.
-
-        Bound methods are collected, so the op impl receives `self` and can
-        use cog state. Returns the registered names (empty if the cog
-        declares no ops).
-        """
         batch: List[Op] = []
         claimed: Dict[str, str] = {}
-        # dir() over the CLASS, getattr on the INSTANCE: gives bound methods
-        # while avoiding triggering instance-level descriptors/properties.
         for attr in dir(type(cog)):
             member = getattr(type(cog), attr, None)
             spec = getattr(member, OP_SPEC_ATTR, None)
@@ -1245,14 +874,6 @@ class OpsRegistry:
         return [built.name for built in batch]
 
     def unregister_owner(self, owner: Any) -> List[str]:
-        """Remove every op owned by `owner` (a cog instance).
-
-        Identity-based (`is`), not name-based: two cogs of the same class
-        must not evict each other's ops. Never raises for an owner that
-        registered nothing — cog teardown can run after a partially failed
-        setup, and unregistration must be safe to call unconditionally.
-        Returns the removed names.
-        """
         removed = [name for name, op in self._ops.items() if op.owner is owner]
         for name in removed:
             del self._ops[name]
@@ -1268,24 +889,11 @@ class OpsRegistry:
     async def call_ids(self, op_name: str, ctx: OpContext,
                        allowed_guild_ids: Optional[frozenset] = None,
                        **raw) -> OpResult:
-        """Id-based invocation: resolve wire params (channel_id, message_id,
-        user_id, role_id, guild_id + scalars) to live objects, then run the
-        op with the same scope and visibility boundaries as `call()`.
-
-        Guild confinement is CALLER policy: pass `allowed_guild_ids` to
-        confine id-resolved targets to those guilds (the in-bot agent loop
-        passes exactly {ctx.guild.id}); the default None means NO
-        confinement — targets resolve anywhere the bot is (the MCP
-        frontend: primitives, access control upstream). Resolution failures
-        come back as OpResult(ok=False), never as raised exceptions.
-        """
         op = self._ops.get(op_name)
         if op is None:
             return OpResult(ok=False, error=f"Unknown op: {op_name}")
         if allowed_guild_ids is not None:
             allowed_guild_ids = frozenset(allowed_guild_ids)
-        # Validate SELF ownership before resolution; object-based calls
-        # repeat the same structural check in Op.__call__.
         if op.scope == OpScope.SELF:
             reason = op.self_call_error(ctx, raw)
             if reason:
@@ -1298,22 +906,10 @@ class OpsRegistry:
         return await op(ctx, **kwargs)
 
 
-# ---------------------------------------------------------------------------
-# The shared registry instance. Frontends import this, not the class.
-# ---------------------------------------------------------------------------
-
 registry = OpsRegistry()
 
 
 def chat_host_path_error(op: Op, raw: Dict[str, Any], guild: Any) -> Optional[str]:
-    """Why the chat agent may not use the host paths in `raw`, or None.
-
-    An op's configured access says who may run it, not which of the
-    operator's files it may read: in chat a host path must sit inside this
-    guild's media library or the emoji download folder. One fixed message,
-    decided before the file is touched, so it reveals nothing about what
-    exists elsewhere. MCP is the operator's own surface and is not confined.
-    """
     from core.media_library import MEDIA_ROOT
     roots = [EMOJI_DOWNLOAD_DIR.resolve()]
     if guild is not None:
@@ -1333,16 +929,6 @@ def chat_host_path_error(op: Op, raw: Dict[str, Any], guild: Any) -> Optional[st
 def load_discord_attachments(
     file_paths: Optional[List[str]] = None,
 ) -> List[discord.File]:
-    """Open local files as discord.File for send_message / send_dm.
-
-    Validates ALL paths (existence, regular-file, extension allowlist,
-    size) before opening ANY, so a rejected path never leaves earlier
-    files dangling open. Files are constructed from paths so discord.py
-    owns the handles — its HTTP layer closes them after the send attempt;
-    a caller that fails BEFORE sending must close them itself.
-
-    Paths are resolved (symlink-followed). Raises ValueError on rejection.
-    """
     paths: List[str] = []
     for raw in (file_paths or []):
         s = str(raw).strip()
@@ -1429,20 +1015,12 @@ async def send_message(ctx: OpContext, channel, content: str = "",
                        file_paths: Optional[List[str]] = None,
                        sticker_id: Optional[int] = None,
                        allowed_mentions=None):
-    # Never-ping by default: model/tool-originated sends must not be able
-    # to ping anyone. An object-based caller that WANTS pings must pass an
-    # explicit allowed_mentions. (Policy hoisted here from the agent-loop
-    # and MCP frontends so no frontend can forget it.)
     text = sanitize_outbound_text(content if content is not None else "")
     if not str(text).strip() and not file_paths and sticker_id is None:
         raise ValueError("send_message requires non-empty content, a file "
                          "attachment, and/or a sticker")
     stickers = None
     if sticker_id is not None:
-        # Stickers resolve against the DESTINATION channel's own guild —
-        # bots can only send a guild's stickers inside that guild, and the
-        # in-guild lookup doubles as the guild-confinement refusal for
-        # foreign sticker ids.
         guild = getattr(channel, "guild", None)
         if guild is None:
             raise ValueError("sticker_id requires a guild channel.")
@@ -1459,15 +1037,10 @@ async def send_message(ctx: OpContext, channel, content: str = "",
         kwargs["stickers"] = stickers
     try:
         if reference_message_id is not None:
-            # Reply to a message in the same channel. mention_author is governed
-            # by allowed_mentions (the frontends pass none), so a reply never pings.
             ref = await fetch_message_in(channel, int(reference_message_id))
             kwargs["reference"] = ref
         return await channel.send(text if str(text).strip() else None, **kwargs)
     except BaseException:
-        # discord.py closes files it was handed once a send is ATTEMPTED;
-        # failures before that point (reference fetch, arg validation)
-        # leave the handles ours to close.
         for f in files:
             f.close()
         raise
@@ -1531,7 +1104,6 @@ async def add_reaction(ctx: OpContext, message, emoji: List[str]):
         except discord.HTTPException as exc:
             failed.append({"emoji": item, "error": f"{type(exc).__name__}: {exc}"})
     if not added:
-        # Nothing landed: surface it as the op's failure, not a soft success.
         raise ValueError("; ".join(f"{f['emoji']}: {f['error']}" for f in failed))
     return {"added": added, **({"failed": failed} if failed else {})}
 
@@ -1559,22 +1131,10 @@ async def remove_reaction(ctx: OpContext, message, emoji: str):
 
 
 async def _index_search(bot, guild_id, channel_ids, limit, author_id, contains):
-    """Query Discord's guild message-search index, newest first — guild-wide
-    when channel_ids is empty, else scoped to those channels (the endpoint
-    accepts repeated channel_id params and unions them; verified live
-    2026-07-21). Documented endpoint (GET /guilds/{guild.id}/messages/search;
-    needs READ_MESSAGE_HISTORY + the MESSAGE_CONTENT intent) — full-history
-    keyword search. include_nsfw is always sent because actor visibility is
-    enforced by our own gates (and this endpoint excludes age-restricted
-    channels by default, which silently hides most of an NSFW-flagged
-    guild). The API pages 25 at a time; raises on any error so the caller
-    can fall back / degrade.
-    """
     from discord.http import Route
     hits = []
     total = None
     while len(hits) < limit:
-        # List-of-tuples so channel_id can repeat; str values for aiohttp.
         params = [
             ("include_nsfw", "true"),
             ("sort_by", "timestamp"),
@@ -1592,14 +1152,10 @@ async def _index_search(bot, guild_id, channel_ids, limit, author_id, contains):
                   guild_id=guild_id),
             params=params)
         total = data.get("total_results")
-        # Each result is a group of messages with the actual match flagged
-        # `hit`; the rest is surrounding context we don't want.
         page = [next((m for m in group if m.get("hit")), group[0])
                 for group in data.get("messages", []) if group]
         if not page:
             break
-        # Same row shape as serialize_message — the fallback scan path uses
-        # it, and consumers must not see two shapes for one op.
         for m in page:
             row = {
                 "id": int(m["id"]),
@@ -1618,14 +1174,6 @@ async def _index_search(bot, guild_id, channel_ids, limit, author_id, contains):
 
 
 async def _drop_hits_actor_cannot_see(ctx: OpContext, guild, hits):
-    """Guild-wide search can surface channels the invoking user can't read;
-    apply the actor-visibility policy of _check_channel_visibility plus the
-    history-specific Read Message History requirement — this is a HISTORY
-    read, so read_messages alone is not enough (the generic gate stays
-    read_messages-only because it also guards non-history ops like
-    send_message). Real Members are filtered; bare id-holder actors are the
-    MCP frontend's documented accepted risk and pass through. Hits in
-    channels the bot no longer resolves are dropped as unverifiable."""
     actor = getattr(ctx, "author", None)
     if actor is None or not hasattr(actor, "guild_permissions"):
         return hits
@@ -1643,34 +1191,22 @@ async def _drop_hits_actor_cannot_see(ctx: OpContext, guild, hits):
             continue
         try:
             p = channel.permissions_for(actor)
-            # History reads need BOTH: View Channel and Read Message History.
-            # Discord treats them as distinct permissions (announcements and
-            # ticket channels commonly grant the first and deny the second),
-            # and search_history runs on the BOT's perms, so the actor's own
-            # history permission must be enforced here.
             if (p.read_messages and p.read_message_history
                     and await _actor_can_access_private_thread(ctx, channel)):
                 access_by_channel[channel_id] = True
                 visible.append(hit)
-        except Exception:  # noqa: BLE001 - odd channel types err to hidden
+        except Exception:
             continue
     return visible
 
 
 def _require_actor_history_perm(ctx: OpContext, channel: Any) -> None:
-    """History-class reads and message-targeted operations need Read
-    Message History, which the generic visibility gate deliberately does NOT
-    check (it stays read_messages-only because it also guards non-history
-    ops like send_message). Same policy as search_history's fallback branch
-    (#71): real Members are enforced; bare id-holder actors are the MCP
-    frontend's documented accepted risk and pass through. Raises ValueError,
-    which Op.__call__ surfaces as OpResult(ok=False)."""
     actor = getattr(ctx, "author", None)
     if actor is None or not hasattr(actor, "guild_permissions"):
         return
     try:
         allowed = bool(channel.permissions_for(actor).read_message_history)
-    except Exception:  # noqa: BLE001 - odd channel types err to hidden
+    except Exception:
         allowed = False
     if not allowed:
         raise ValueError("actor lacks Read Message History in this channel")
@@ -1740,7 +1276,6 @@ async def search_history(ctx: OpContext, guild=None, channels=None,
     guild = scoped[0].guild if scoped else (guild or ctx.guild)
     if guild is None:
         raise ValueError("search_history needs a channel or a guild context.")
-    # Snowflake scalars arrive as strings on the wire; compare as ints.
     if author_id is not None:
         author_id = _as_int(author_id, "author_id")
     if contains_any is None:
@@ -1750,7 +1285,6 @@ async def search_history(ctx: OpContext, guild=None, channels=None,
     terms = list(dict.fromkeys(t.strip() for t in contains_any if t.strip()))
     if not terms or len(terms) > SEARCH_TERMS_MAX:
         raise ValueError(f"contains_any needs 1-{SEARCH_TERMS_MAX} non-empty keywords.")
-    # Sequential: the search endpoint is tightly rate-limited per guild.
     return {"terms": [
         {"contains": term,
          **await _search_history_one(ctx, guild, scoped, limit, author_id, term)}
@@ -1758,7 +1292,6 @@ async def search_history(ctx: OpContext, guild=None, channels=None,
 
 
 async def _search_history_one(ctx, guild, scoped, limit, author_id, contains):
-    """One keyword (or none) of search_history: index first, then fallback."""
     try:
         hits, total = await _index_search(
             ctx.bot, guild.id, [c.id for c in scoped],
@@ -1767,9 +1300,6 @@ async def _search_history_one(ctx, guild, scoped, limit, author_id, contains):
         hits = await _drop_hits_actor_cannot_see(ctx, guild, hits)
         payload = {"messages": hits, "count": len(hits)}
         if len(hits) < pre:
-            # Some matches sit in channels the invoking user cannot read.
-            # The index's total counts THOSE too, so returning it would
-            # disclose activity in hidden channels — omit it and say why.
             payload["note"] = ("some matches were in channels the invoking "
                                "user cannot read and were dropped; "
                                "total_matches omitted")
@@ -1777,9 +1307,6 @@ async def _search_history_one(ctx, guild, scoped, limit, author_id, contains):
             payload["total_matches"] = total
         return payload
     except Exception as exc:
-        # Index cold, endpoint withdrawn, or intent missing — degrade rather
-        # than failing the tool outright, and SAY so in the payload so the
-        # model doesn't overclaim "never said".
         logger = getattr(ctx.bot, "logger", None)
         if logger:
             logger.warning(
@@ -1791,9 +1318,6 @@ async def _search_history_one(ctx, guild, scoped, limit, author_id, contains):
                              "multi-channel search require it — retry with "
                              "channel_ids: [one channel id] to scan that "
                              "channel's recent messages")}
-        # The fallback bypasses _drop_hits_actor_cannot_see (it reads with
-        # the BOT's perms), so enforce the actor's Read Message History
-        # here; same real-Member-only policy as the generic gate.
         actor = getattr(ctx, "author", None)
         if actor is not None and hasattr(actor, "guild_permissions"):
             try:
@@ -1801,14 +1325,11 @@ async def _search_history_one(ctx, guild, scoped, limit, author_id, contains):
                     return {"messages": [], "count": 0,
                             "note": ("actor lacks Read Message History in "
                                      "this channel")}
-            except Exception:  # noqa: BLE001 - odd channel types err to hidden
+            except Exception:
                 return {"messages": [], "count": 0,
                         "note": ("could not verify actor's history "
                                  "permission in this channel")}
         results = []
-        # Whole-word regex approximates the index path's whole-word
-        # semantics — a bare substring test would silently CHANGE what
-        # counts as a match between the two paths.
         word = (re.compile(rf"\b{re.escape(contains)}\b", re.IGNORECASE)
                 if contains is not None else None)
         async for message in scoped[0].history(limit=limit):
@@ -1825,10 +1346,6 @@ async def _search_history_one(ctx, guild, scoped, limit, author_id, contains):
 
 
 def _serialize_full_message(message: Any) -> Dict[str, Any]:
-    """serialize_message plus the inspection fields get_message promises:
-    attachments (filename+url), pinned flag, jump_url. Embeds ride on
-    serialize_message (bodies, not a count) so read_history / search_history
-    / get_message share one shape."""
     payload = serialize_message(message)
     payload["attachments"] = [
         {"filename": a.filename, "url": a.url}
@@ -1854,7 +1371,6 @@ def _serialize_full_message(message: Any) -> Dict[str, Any]:
     group="messaging",
 )
 async def get_message(ctx: OpContext, message):
-    # The shared MESSAGE gate already enforces actor history access.
     return message
 
 
@@ -1892,9 +1408,6 @@ async def get_message(ctx: OpContext, message):
 async def read_history(ctx: OpContext, channel, limit: int = 50,
                        before_message_id: Optional[int] = None,
                        after_message_id: Optional[int] = None):
-    # The generic gate checks read_messages only; a chronological scan is a
-    # HISTORY read and must also enforce the actor's Read Message History
-    # (same #71 policy as search_history's fallback branch).
     _require_actor_history_perm(ctx, channel)
     before = (discord.Object(id=before_message_id)
               if before_message_id is not None else None)
@@ -1904,9 +1417,6 @@ async def read_history(ctx: OpContext, channel, limit: int = 50,
     async for message in channel.history(limit=limit, before=before,
                                          after=after):
         rows.append(serialize_message(message))
-    # history() iteration order depends on the cursors (newest-first by
-    # default, oldest-first when `after` is set); snowflakes are monotonic,
-    # so sorting by id presents oldest-first regardless.
     rows.sort(key=lambda r: r["id"])
     return {"messages": rows, "count": len(rows)}
 
@@ -1995,9 +1505,6 @@ async def unpin_message(ctx: OpContext, message):
     group="messaging",
 )
 async def list_pins(ctx: OpContext, channel, limit: int = 50):
-    # Discord gates the pins endpoint itself on Read Message History, so the
-    # actor must hold it too (#71 policy; the generic gate checks only
-    # read_messages).
     _require_actor_history_perm(ctx, channel)
     rows = []
     async for message in channel.pins(limit=limit):
@@ -2031,9 +1538,6 @@ async def create_thread(ctx: OpContext, channel, name: str, message=None):
 
 
 def _reaction_matches(reaction: Any, emoji: str) -> bool:
-    """Match a wire emoji string against a live Reaction: the literal form
-    (unicode char or '<:name:id>') or the name:id reaction_form add_reaction
-    accepts — both, so callers can echo back whatever form they hold."""
     if str(reaction.emoji) == emoji:
         return True
     em = reaction.emoji
@@ -2102,7 +1606,6 @@ async def list_reactions(ctx: OpContext, message, emoji: Optional[str] = None,
     group="messaging",
 )
 async def trigger_typing(ctx: OpContext, channel):
-    # Awaiting the Typing object fires the one-shot ~10s indicator (2.6).
     await channel.typing()
     return True
 
@@ -2114,10 +1617,6 @@ async def trigger_typing(ctx: OpContext, channel):
     "deletable via delete_message). Cross-guild destinations are refused.",
     params=[
         OpParam("message", ParamKind.MESSAGE, "Message to forward."),
-        # A SNOWFLAKE scalar on purpose, NOT a second ParamKind.CHANNEL: the
-        # MESSAGE param already claims the channel_id wire name for the
-        # SOURCE channel, so the destination must travel under its own name
-        # (same dodge delete_dm documents for its message_id).
         OpParam("destination_channel_id", ParamKind.SNOWFLAKE,
                 "Channel id to forward into (must be in the same guild)."),
     ],
@@ -2131,10 +1630,6 @@ async def trigger_typing(ctx: OpContext, channel):
     group="messaging",
 )
 async def forward_message(ctx: OpContext, message, destination_channel_id: int):
-    # The destination arrives as a bare snowflake, so the shared resolver's
-    # guild confinement must be applied here in-impl: confine it to the
-    # SOURCE message's guild, which both keeps the op honestly GUILD-scoped
-    # and blocks cross-guild exfiltration regardless of frontend policy.
     source_guild = getattr(message, "guild", None) or getattr(
         getattr(message, "channel", None), "guild", None)
     if source_guild is None:
@@ -2142,8 +1637,6 @@ async def forward_message(ctx: OpContext, message, destination_channel_id: int):
     destination = await resolve_channel(
         ctx.bot, _as_int(destination_channel_id, "destination_channel_id"),
         frozenset({source_guild.id}))
-    # The generic gate already covered the SOURCE channel (via the resolved
-    # message); the destination resolved after gating, so check it here.
     vis_ok, vis_reason = _check_channel_visibility(
         ctx, {"destination": destination})
     if not vis_ok:
@@ -2216,8 +1709,6 @@ async def send_embed(ctx: OpContext, channel, title: Optional[str] = None,
         embed.set_image(url=image_url)
     if footer is not None:
         embed.set_footer(text=footer)
-    # Same never-ping default as send_message (embed text can't ping, but
-    # the policy travels with every send-class op so no caller can forget).
     return await channel.send(
         embed=embed,
         allowed_mentions=allowed_mentions
@@ -2332,10 +1823,6 @@ async def end_poll(ctx: OpContext, message):
     params=[
         OpParam("message", ParamKind.MESSAGE,
                 "Message carrying the poll."),
-        # Poll answer ids are small per-poll ordinals, not snowflakes, but
-        # every *_id wire param travels as a string by registry convention
-        # (see _SNOWFLAKE_JSON_TYPE) — SNOWFLAKE kind gives the string wire
-        # type and central int coercion.
         OpParam("answer_id", ParamKind.SNOWFLAKE,
                 "Answer id to enumerate voters for (from "
                 "get_poll_results)."),
@@ -2449,26 +1936,6 @@ async def list_members(ctx: OpContext, channel, status: Optional[str] = None,
     return results
 
 
-# ---------------------------------------------------------------------------
-# Direct messages.
-#
-# DM channels belong to no guild, so they cannot travel through the CHANNEL
-# param kind (which rejects guild-less targets by design). These ops resolve
-# a USER (guild-independent, one-to-one with the API: POST /users/@me/channels
-# takes only the recipient id) and open the DM channel from that user. A raw
-# DM channel id is never accepted from the wire.
-#
-# DM ops take a user id and nothing else — no membership check is needed,
-# because Discord itself refuses bot DMs to users who share no guild.
-#
-# CONSENT IS DELIBERATELY NOT ENFORCED HERE. Whether a given user has opted in
-# is a per-deployment convention (one guild's opt-in role id is meaningless in
-# another, and some deployments use none), so authorization belongs to the
-# caller — typically by calling list_role_members for whatever role that
-# deployment treats as consent, and DMing only that set. Do not add a role
-# check to this op; it would be wrong for every other deployment.
-# ---------------------------------------------------------------------------
-
 @registry.op(
     "send_dm",
     "Send a direct message to a user. Never pings. Optional local file "
@@ -2499,7 +1966,6 @@ async def list_members(ctx: OpContext, channel, status: Optional[str] = None,
 async def send_dm(ctx: OpContext, user, content: str = "",
                   file_paths: Optional[List[str]] = None,
                   allowed_mentions=None):
-    # Same never-ping default as send_message; a DM notifies on its own.
     text = sanitize_outbound_text(content if content is not None else "")
     if not str(text).strip() and not file_paths:
         raise ValueError("send_dm requires non-empty content and/or a file attachment")
@@ -2512,15 +1978,12 @@ async def send_dm(ctx: OpContext, user, content: str = "",
     try:
         message = await user.send(text if str(text).strip() else None, **kwargs)
     except BaseException:
-        # Same pre-send handle ownership rule as send_message.
         for f in files:
             f.close()
         raise
-    # Store our own side too, so read_dms returns a conversation rather than
-    # a one-sided mailbox.
     try:
         log_dm(user.id, row_from_message(message, user.id))
-    except Exception:  # noqa: BLE001 - a storage failure must not undo a sent DM
+    except Exception:
         logger = getattr(ctx.bot, "logger", None)
         if logger:
             logger.warning("send_dm: failed to persist outbound DM", exc_info=True)
@@ -2563,7 +2026,6 @@ async def send_dm(ctx: OpContext, user, content: str = "",
 )
 async def read_dms(ctx: OpContext, user, since: Optional[str] = None,
                    after_message_id: Optional[int] = None, limit: int = 50):
-    # File I/O off the event loop: a large transcript must not stall the bot.
     return await asyncio.to_thread(load_dms, user.id, limit=limit,
                                    since=since, after_id=after_message_id)
 
@@ -2605,7 +2067,7 @@ async def fetch_dms(ctx: OpContext, user, limit: int = 50,
     rows = []
     async for msg in channel.history(limit=limit, before=before):
         rows.append(row_from_message(msg, user.id))
-    rows.reverse()  # history() yields newest-first; present oldest-first
+    rows.reverse()
     return rows
 
 
@@ -2618,10 +2080,6 @@ async def fetch_dms(ctx: OpContext, user, limit: int = 50,
     params=[
         OpParam("user", ParamKind.USER,
                 "Discord user id whose DM conversation holds the message."),
-        # A SNOWFLAKE scalar on purpose, NOT ParamKind.MESSAGE: MESSAGE
-        # implies a required channel_id and resolves through the
-        # guild-refusing channel resolver — exactly what DM ops must avoid
-        # (see the section comment above).
         OpParam("message_id", ParamKind.SNOWFLAKE,
                 "Discord message id of the bot-authored DM to delete."),
     ],
@@ -2640,8 +2098,6 @@ async def delete_dm(ctx: OpContext, user, message_id: int):
             "delete_dm can only retract the bot's own messages — Discord "
             "does not allow deleting the other participant's DMs.")
     await message.delete()
-    # The logs/dms/ transcript row is deliberately untouched: it is the
-    # audit record that the DM existed and was retracted.
     return True
 
 
@@ -2653,8 +2109,6 @@ async def delete_dm(ctx: OpContext, user, message_id: int):
     params=[
         OpParam("user", ParamKind.USER,
                 "Discord user id whose DM conversation holds the message."),
-        # Same SNOWFLAKE-not-MESSAGE dodge as delete_dm: MESSAGE implies a
-        # required channel_id and the guild-refusing channel resolver.
         OpParam("message_id", ParamKind.SNOWFLAKE,
                 "Discord message id of the bot-authored DM to edit."),
         OpParam("content", ParamKind.STRING, "Replacement text."),
@@ -2679,14 +2133,11 @@ async def edit_dm(ctx: OpContext, user, message_id: int, content: str):
             "edit_dm can only edit the bot's own messages — Discord does "
             "not allow editing the other participant's DMs.")
     edited = await message.edit(content=content)
-    # Append an update note to the transcript (the original row is kept as
-    # the audit record of what was first sent), same failure policy as
-    # send_dm: a storage failure must not undo a successful edit.
     try:
         row = row_from_message(edited, user.id)
         row["edited"] = True
         log_dm(user.id, row)
-    except Exception:  # noqa: BLE001
+    except Exception:
         logger = getattr(ctx.bot, "logger", None)
         if logger:
             logger.warning("edit_dm: failed to persist DM edit note",
@@ -2695,9 +2146,6 @@ async def edit_dm(ctx: OpContext, user, message_id: int, content: str):
 
 
 def _dm_conversation_rows(limit: int) -> List[Dict[str, Any]]:
-    """Blocking half of list_dm_conversations (runs via asyncio.to_thread,
-    same as read_dms' file I/O): enumerate stored transcripts and read each
-    one's newest row for a last_message_at timestamp."""
     rows = []
     for uid in list_dm_users()[:limit]:
         tail = load_dms(uid, limit=1)
@@ -2731,7 +2179,6 @@ def _dm_conversation_rows(limit: int) -> List[Dict[str, Any]]:
     group="dm",
 )
 async def list_dm_conversations(ctx: OpContext, limit: int = 100):
-    # File I/O off the event loop, same as read_dms.
     rows = await asyncio.to_thread(_dm_conversation_rows, limit)
     for row in rows:
         cached = ctx.bot.get_user(row["user_id"])
@@ -2748,8 +2195,6 @@ async def list_dm_conversations(ctx: OpContext, limit: int = 100):
     params=[
         OpParam("user", ParamKind.USER,
                 "Discord user id whose DM conversation holds the message."),
-        # Same SNOWFLAKE-not-MESSAGE dodge as delete_dm: MESSAGE implies a
-        # required channel_id and the guild-refusing channel resolver.
         OpParam("message_id", ParamKind.SNOWFLAKE,
                 "DM message id to react to."),
         OpParam("emoji", ParamKind.STRING,
@@ -2794,8 +2239,6 @@ async def remove_dm_reaction(ctx: OpContext, user, message_id: int,
                              emoji: str):
     channel = user.dm_channel or await user.create_dm()
     message = await channel.fetch_message(message_id)
-    # Passing the bot's own user makes this structurally self-scoped: the
-    # API call can only ever remove the bot's reaction.
     await message.remove_reaction(emoji, ctx.bot.user)
     return True
 
@@ -2867,14 +2310,9 @@ def _serialize_user_profile(u: Any) -> Dict[str, Any]:
     group="guild",
 )
 async def get_user(ctx: OpContext, user):
-    # The cache-then-fetch resolver may hand back a gateway-cached User,
-    # which never carries banner/accent_colour (Discord only serves those
-    # on GET /users/{id}); re-fetch for the full profile and fall back to
-    # the resolved user if the fetch fails (the public-cache facts still
-    # answer most of the question).
     try:
         return await ctx.bot.fetch_user(user.id)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return user
 
 
@@ -2896,13 +2334,11 @@ def serialize_role(role: Any) -> Dict[str, Any]:
         "mentionable": role.mentionable,
         "managed": role.managed,
         "member_count": len(role.members),
-        # Guild-level grants only; channel ACLs live in list_channel_overwrites.
         "permissions": [name for name, value in role.permissions if value],
     }
 
 
 def _guard_editable(role: Any):
-    """Managed (integration) roles and @everyone are not editable/deletable."""
     if role.managed:
         raise ValueError(f"Role '{role.name}' is managed by an integration and cannot be modified.")
     if role.is_default():
@@ -2956,15 +2392,11 @@ async def list_roles(ctx: OpContext, guild, include_permissions: bool = False):
 )
 async def list_role_members(ctx: OpContext, guild, role,
                             include_bots: bool = False, limit: int = 100):
-    # role.members reads the member CACHE — silently short on a guild that
-    # hasn't finished chunking. This op is the documented way to select who
-    # an agent may contact, so under-reporting means silently skipping
-    # people: chunk first if the cache is incomplete.
     if not guild.chunked:
         try:
             await guild.chunk()
         except discord.ClientException:
-            pass  # members intent unavailable; cache is the best we have
+            pass
     results = []
     for m in role.members:
         if not include_bots and getattr(m, "bot", False):
@@ -3086,9 +2518,6 @@ async def delete_role(ctx: OpContext, guild, role):
     return info
 
 
-# Discord rejects custom emoji images above 256KB. Checked here so an
-# oversized file fails with a clear message instead of a raw HTTP 400, and
-# so we never read a huge file into memory to hand to the API.
 EMOJI_MAX_BYTES = 256 * 1024
 EMOJI_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
 
@@ -3100,21 +2529,13 @@ def serialize_emoji(emoji: Any) -> Dict[str, Any]:
         "animated": emoji.animated,
         "managed": emoji.managed,
         "url": str(emoji.url),
-        # The literal form add_reaction/message content needs. Getting this
-        # wrong is the single most common custom-emoji mistake, so the op
-        # hands back the exact string rather than making callers build it.
         "mention": str(emoji),
         "reaction_form": f"{emoji.name}:{emoji.id}",
-        # Role restriction: empty means everyone may use the emoji.
         "roles": [r.id for r in (getattr(emoji, "roles", None) or [])],
     }
 
 
 def _require_guild_emoji(guild, emoji_id: int):
-    """Resolve an emoji id against THIS guild. Emoji are not resolved by the
-    shared id resolver (no ParamKind), so guild confinement is enforced here:
-    an id from another guild must not be editable/deletable through an op
-    scoped to this one."""
     for e in guild.emojis:
         if e.id == emoji_id:
             return e
@@ -3133,12 +2554,6 @@ def _guard_emoji_editable(emoji: Any):
 
 
 def load_emoji_image(file_path: str) -> bytes:
-    """Read a local image as bytes for create_custom_emoji.
-
-    Unlike send_message attachments (which discord.py streams from a path),
-    the emoji API takes raw bytes, so this validates BEFORE reading: a
-    2GB file must not be slurped into memory just to be rejected.
-    """
     path = Path(str(file_path).strip()).expanduser()
     try:
         path = path.resolve(strict=True)
@@ -3242,8 +2657,6 @@ async def edit_emoji(ctx: OpContext, guild, emoji_id: int, name: str,
     _guard_emoji_editable(emoji)
     kwargs: Dict[str, Any] = {"name": name}
     if role_ids is not None:
-        # Same in-guild refusal as ROLE params: an id from another guild
-        # must not restrict (or unlock) an emoji through this op.
         kwargs["roles"] = [resolve_role(guild, _as_int(rid, "role_ids"))
                            for rid in role_ids]
     edited = await emoji.edit(
@@ -3278,18 +2691,9 @@ async def delete_emoji(ctx: OpContext, guild, emoji_id: int):
     return info
 
 
-# ---------------------------------------------------------------------------
-# Stickers (2026-08 expressive-domain gap pass) — the exact sibling surface
-# of the emoji ops above, sharing the "emojis" group (relabeled "Emojis &
-# stickers"). Discord's sticker upload limit differs from the emoji one:
-# 512KB, and lottie (.json) is a valid format alongside png/apng/gif.
-# ---------------------------------------------------------------------------
-
 STICKER_MAX_BYTES = 512 * 1024
 STICKER_EXTENSIONS = frozenset({".png", ".apng", ".gif", ".json"})
 
-# Where download_emoji drops fetched images: <repo>/media/tmp. A module
-# constant (not inlined) so tests can point it at a tmp dir.
 EMOJI_DOWNLOAD_DIR = Path(__file__).resolve().parent.parent / "media" / "tmp"
 
 
@@ -3299,7 +2703,6 @@ def serialize_sticker(sticker: Any) -> Dict[str, Any]:
         "id": sticker.id,
         "name": sticker.name,
         "description": getattr(sticker, "description", None),
-        # The related unicode emoji Discord requires on every sticker.
         "emoji": getattr(sticker, "emoji", None),
         "format": getattr(fmt, "name", str(fmt) if fmt is not None else None),
         "url": str(sticker.url),
@@ -3307,9 +2710,6 @@ def serialize_sticker(sticker: Any) -> Dict[str, Any]:
 
 
 def _require_guild_sticker(guild, sticker_id: int):
-    """Resolve a sticker id against THIS guild — same in-impl guild
-    confinement as _require_guild_emoji (stickers have no ParamKind, so the
-    shared resolver never sees them)."""
     for s in getattr(guild, "stickers", ()) or ():
         if s.id == sticker_id:
             return s
@@ -3320,9 +2720,6 @@ def _require_guild_sticker(guild, sticker_id: int):
 
 
 def _guard_sticker_editable(sticker: Any):
-    """Only guild-owned stickers are editable/deletable; a standard
-    (Discord-pack) sticker id must be refused, mirroring the managed-emoji
-    guard."""
     stype = getattr(sticker, "type", None)
     if stype is not None and stype != discord.StickerType.guild:
         raise ValueError(
@@ -3332,10 +2729,6 @@ def _guard_sticker_editable(sticker: Any):
 
 
 def load_sticker_file(file_path: str) -> Path:
-    """Validate a local sticker file BEFORE any upload: existence,
-    regular-file, extension allowlist, and Discord's 512KB sticker cap.
-    Returns the resolved path (create_sticker hands discord.File the path,
-    unlike the emoji API's raw bytes)."""
     path = Path(str(file_path).strip()).expanduser()
     try:
         path = path.resolve(strict=True)
@@ -3408,9 +2801,6 @@ async def list_stickers(ctx: OpContext, guild):
 )
 async def create_sticker(ctx: OpContext, guild, name: str, description: str, *,
                          emoji: str, file_path: str):
-    # Reads the HOST filesystem — same explicit admin gate as create_emoji,
-    # kept even though the op is already ADMIN so the rule survives a
-    # future tier change.
     if not 2 <= len(str(name)) <= 30:
         raise ValueError(
             f"Sticker names must be 2-30 characters, got {len(str(name))}.")
@@ -3422,8 +2812,6 @@ async def create_sticker(ctx: OpContext, guild, name: str, description: str, *,
             reason=f"create_sticker op by {ctx.author} ({ctx.author.id})",
         )
     finally:
-        # discord.py closes files it was handed once the request runs;
-        # File.close() is safe to repeat and covers pre-request failures.
         file.close()
 
 
@@ -3533,11 +2921,8 @@ async def download_emoji(ctx: OpContext, guild, emoji_id: int,
         asset = _require_guild_emoji(guild, asset_id)
         ext = ".gif" if getattr(asset, "animated", False) else ".png"
     data = await asset.read()
-    # Asset names are Discord-validated (word characters), but sanitize
-    # anyway — the name lands in a server-side filename.
     safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", str(asset.name)) or "asset"
     dest = Path(EMOJI_DOWNLOAD_DIR) / f"{safe_name}_{asset.id}{ext}"
-    # File I/O off the event loop, same policy as read_dms.
     def _write() -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
@@ -3589,30 +2974,11 @@ async def list_channel_overwrites(ctx: OpContext, guild, channel=None, role=None
 
 
 
-# ---------------------------------------------------------------------------
-# Channels & threads (2026-08 channels-domain gap pass).
-#
-# Threads travel through the ordinary CHANNEL param kind — a thread IS a
-# channel to the resolver and to the channel-visibility gate — with an
-# in-impl isinstance guard where an op only makes sense for one or the
-# other (edit_thread owns thread edits; edit_channel/set_slowmode refuse
-# threads so there is exactly one op per edit surface).
-#
-# Deliberately NOT here (owner-tier decisions, see the channels gap sheet):
-# channel create/delete/clone/move, overwrite writes, invites, webhooks,
-# archived PRIVATE thread enumeration, and thread add_user/remove_user
-# (an unsuppressable ping — conflicts with the never-ping invariant).
-# ---------------------------------------------------------------------------
-
-# Discord accepts exactly these auto-archive durations (minutes).
 THREAD_AUTO_ARCHIVE_DURATIONS = (60, 1440, 4320, 10080)
-# Discord's slowmode cap: 6 hours.
 SLOWMODE_MAX_SECONDS = 21600
 
 
 def _require_thread(channel: Any) -> Any:
-    """Thread-only ops accept any CHANNEL on the wire; refuse non-threads
-    with a clear error instead of an AttributeError mid-call."""
     if not isinstance(channel, discord.Thread):
         raise ValueError(
             f"Channel {getattr(channel, 'id', '?')} is not a thread "
@@ -3672,8 +3038,6 @@ async def get_channel_info(ctx: OpContext, channel):
         "default_auto_archive_duration": getattr(
             channel, "default_auto_archive_duration", None),
     }
-    # Type-specific facets appear only where the channel type carries them,
-    # so a text channel's payload doesn't grow null voice fields.
     if hasattr(channel, "bitrate"):
         payload["bitrate"] = channel.bitrate
         payload["user_limit"] = getattr(channel, "user_limit", None)
@@ -3687,18 +3051,10 @@ async def get_channel_info(ctx: OpContext, channel):
 
 
 async def _drop_threads_actor_cannot_see(ctx: OpContext, guild, threads, limit=500):
-    """Guild-wide thread enumeration can surface threads whose PARENT channel
-    the invoking user cannot read — same actor-visibility policy as
-    _drop_hits_actor_cannot_see (real Members filtered; bare id-holder
-    actors are the MCP frontend's documented accepted risk and pass
-    through). Threads whose parent no longer resolves are dropped as
-    unverifiable."""
     actor = getattr(ctx, "author", None)
     if actor is None or not hasattr(actor, "guild_permissions"):
         return threads
     visible = []
-    # Bound REST membership lookups as well as returned rows. Large active
-    # thread sets must not cause unbounded per-call authorization work.
     for t in threads[:500]:
         parent = (guild.get_channel(getattr(t, "parent_id", None))
                   if guild else None)
@@ -3710,7 +3066,7 @@ async def _drop_threads_actor_cannot_see(ctx: OpContext, guild, threads, limit=5
                 visible.append(t)
                 if len(visible) >= limit:
                     break
-        except Exception:  # noqa: BLE001 - odd channel types err to hidden
+        except Exception:
             continue
     return visible
 
@@ -3756,10 +3112,6 @@ async def list_threads(ctx: OpContext, guild, channel=None,
                 f"parent threads.")
         threads = list(channel.threads)
         if include_archived:
-            # Public archived threads only. archived_threads(private=True)
-            # needs manage_threads and enumerates invite-only conversations
-            # — deliberately out of scope (thread MEMBERSHIP, not channel
-            # readability, is the real boundary there).
             async for t in channel.archived_threads(limit=limit):
                 threads.append(t)
     else:
@@ -3797,8 +3149,6 @@ async def list_thread_members(ctx: OpContext, channel):
         joined_at = getattr(tm, "joined_at", None)
         rows.append({
             "id": tm.id,
-            # Resolved via the guild member cache; None when the member is
-            # not cached — the id is always present.
             "display_name": getattr(member, "display_name", None),
             "joined_at": joined_at.isoformat() if joined_at else None,
         })
@@ -3978,8 +3328,6 @@ async def edit_channel(ctx: OpContext, channel, name: Optional[str] = None,
             "Nothing to edit: pass at least one of name/topic/nsfw.")
     edited = await channel.edit(
         reason=f"edit_channel op by {ctx.author} ({ctx.author.id})", **kwargs)
-    # channel.edit returns the updated channel, or None for edits discord.py
-    # treats as purely positional — fall back to the original object.
     target = edited if edited is not None else channel
     return {
         "id": target.id,
@@ -4065,7 +3413,6 @@ async def create_forum_post(ctx: OpContext, channel, name: str, content: str,
     kwargs: Dict[str, Any] = {
         "name": name,
         "content": content,
-        # Same never-ping policy as every send-class op.
         "allowed_mentions": discord.AllowedMentions.none(),
     }
     if applied:
@@ -4073,20 +3420,6 @@ async def create_forum_post(ctx: OpContext, channel, name: str, content: str,
     return await channel.create_thread(**kwargs)
 
 
-# ---------------------------------------------------------------------------
-# Guild & members (2026-08 guild-domain gap pass).
-#
-# Grouping rule for this section: an admin could already do it by hand in the
-# Discord client without a confirmation dialog. That is why timeout_member is
-# here (duration picker, no confirm, reversible any moment via remove_timeout)
-# while kick/ban/prune/unban are grouped with the destructive ops further down —
-# the client confirms those and they eject people irreversibly.
-#
-# Datetimes serialize as ISO strings; ids stay ints in results like every
-# serializer above (the string-snowflake rule is a WIRE-INPUT rule).
-# ---------------------------------------------------------------------------
-
-# Discord's timeout cap: 28 days.
 TIMEOUT_MAX_MINUTES = 40320
 
 
@@ -4096,16 +3429,12 @@ def _iso(dt: Any) -> Optional[str]:
 
 def _op_audit_reason(ctx: OpContext, op_name: str,
                      reason: Optional[str]) -> str:
-    """Audit-log reason: the caller's own text when given, else the same
-    actor stamp edit_thread/edit_channel write."""
     if reason is not None and str(reason).strip():
         return str(reason)
     return f"{op_name} op by {ctx.author} ({ctx.author.id})"
 
 
 def _serialize_activity(a: Any) -> Dict[str, Any]:
-    """One presence activity: type (playing/listening/custom/...), name,
-    and details when the activity carries them."""
     a_type = getattr(a, "type", None)
     row: Dict[str, Any] = {
         "type": getattr(a_type, "name", None) or (str(a_type) if a_type is not None else None),
@@ -4128,7 +3457,6 @@ def serialize_member_profile(m: Any) -> Dict[str, Any]:
         "display_name": m.display_name,
         "nick": getattr(m, "nick", None),
         "bot": bool(getattr(m, "bot", False)),
-        # @everyone is implicit membership, not information — excluded.
         "roles": [
             {"id": r.id, "name": r.name}
             for r in getattr(m, "roles", [])
@@ -4141,7 +3469,6 @@ def serialize_member_profile(m: Any) -> Dict[str, Any]:
         "premium_since": _iso(getattr(m, "premium_since", None)),
         "timed_out_until": _iso(getattr(m, "timed_out_until", None)),
         "status": str(getattr(m, "status", "offline")),
-        # Per-platform presence, same enum-to-string treatment as status.
         "client_status": {
             "desktop": str(getattr(m, "desktop_status", "offline")),
             "mobile": str(getattr(m, "mobile_status", "offline")),
@@ -4149,10 +3476,7 @@ def serialize_member_profile(m: Any) -> Dict[str, Any]:
         },
         "activities": [_serialize_activity(a)
                        for a in (getattr(m, "activities", None) or [])],
-        # Asset.__str__ is the CDN url; display_avatar always resolves
-        # (custom avatar or default) on a real Member.
         "avatar_url": str(avatar) if avatar else None,
-        # The per-guild avatar override, when the member set one.
         "guild_avatar_url": str(guild_avatar) if guild_avatar else None,
         "pending": bool(getattr(m, "pending", False)),
     }
@@ -4181,8 +3505,6 @@ def serialize_member_profile(m: Any) -> Dict[str, Any]:
     group="guild-info",
 )
 async def get_member(ctx: OpContext, member, guild=None):
-    # The MEMBER resolver already fetched the member; bare pass-through to
-    # the serializer, same as get_message.
     return member
 
 
@@ -4195,8 +3517,6 @@ async def get_member(ctx: OpContext, member, guild=None):
     scope=OpScope.GUILD, group="guild-info",
 )
 async def list_guild_members(ctx: OpContext, guild, limit: int = 100, after_user_id: Optional[int] = None):
-    # REST pagination does not require an unbounded guild.chunk() or trust an
-    # incomplete cache. fetch_members is the installed discord.py primitive.
     kwargs = {"limit": limit}
     if after_user_id is not None:
         kwargs["after"] = discord.Object(id=after_user_id)
@@ -4310,8 +3630,6 @@ async def search_members(ctx: OpContext, guild, query: str, limit: int = 10):
 )
 async def set_nickname(ctx: OpContext, member, nick: Optional[str] = None,
                        reason: Optional[str] = None, guild=None):
-    # Empty/whitespace clears, same as omitting: there is no meaningful
-    # all-whitespace nickname, and 'empty clears' matches the client.
     cleaned = nick if nick is not None and str(nick).strip() else None
     await member.edit(nick=cleaned,
                       reason=_op_audit_reason(ctx, "set_nickname", reason))
@@ -4421,8 +3739,6 @@ async def list_bans(ctx: OpContext, guild, limit: int = 100,
 
 
 def _audit_change_value(value: Any) -> Any:
-    """AuditLogDiff values include live objects (roles, overwrites, colours);
-    keep JSON scalars as-is and stringify everything else defensively."""
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     return str(value)
@@ -4480,8 +3796,6 @@ async def fetch_audit_logs(ctx: OpContext, guild, limit: int = 50,
         kwargs["before"] = discord.Object(id=before)
     entries = []
     async for e in guild.audit_logs(**kwargs):
-        # AuditLogDiff iterates as (attribute, value) pairs; union the
-        # before/after keys so one-sided changes (e.g. a create) still show.
         before_diff = dict(e.changes.before)
         after_diff = dict(e.changes.after)
         changes = [
@@ -4548,7 +3862,6 @@ async def list_integrations(ctx: OpContext, guild):
             "account_id": getattr(account, "id", None),
             "account_name": getattr(account, "name", None),
         }
-        # Bot integrations only: the connected application's bot user id.
         bot_user = getattr(getattr(integration, "application", None),
                            "user", None)
         if bot_user is not None:
@@ -4588,13 +3901,11 @@ async def list_invites(ctx: OpContext, guild):
         })
     return {
         "invites": rows,
-        # Cache read; None when the guild has no vanity URL set.
         "vanity_code": getattr(guild, "vanity_url_code", None),
         "count": len(rows),
     }
 
 
-# Discord's invite caps: max_age tops out at 7 days, max_uses at 100.
 INVITE_MAX_AGE_SECONDS = 604800
 INVITE_MAX_USES = 100
 
@@ -4678,13 +3989,9 @@ async def create_invite(ctx: OpContext, channel, max_age_seconds: int = 86400,
     group="invites",
 )
 async def revoke_invite(ctx: OpContext, guild, code: str):
-    # Accept a bare code or a pasted invite URL; the last path segment is
-    # the code either way.
     wanted = str(code).strip().rstrip("/").rsplit("/", 1)[-1]
     if not wanted:
         raise ValueError("revoke_invite requires a non-empty invite code.")
-    # Match against the guild's OWN invite list — never Client.delete_invite
-    # on an unverified code, which would reach invites of foreign guilds.
     target = next((inv for inv in await guild.invites()
                    if inv.code == wanted), None)
     if target is None:
@@ -4731,8 +4038,6 @@ async def list_webhooks(ctx: OpContext, guild, channel=None):
     for w in hooks:
         creator = getattr(w, "user", None)
         wtype = getattr(w, "type", None)
-        # Deliberately NO url and NO token — either one is a persistent
-        # unauthenticated posting credential.
         rows.append({
             "id": w.id,
             "name": w.name,
@@ -4745,29 +4050,7 @@ async def list_webhooks(ctx: OpContext, guild, channel=None):
     return {"webhooks": rows, "count": len(rows)}
 
 
-# ---------------------------------------------------------------------------
-# Voice, scheduled-event, and automod ops (2026-08 voice-domain gap pass).
-#
-# Same grouping rule as the guild-domain section above: everything here is
-# either a read any member gets in the client (the voice sidebar, the events
-# tab) or a no-confirmation reversible client action (dragging a member
-# between voice channels, the server-mute checkbox). Kick/ban/prune, event
-# delete/cancel, automod CRUD, and stage go-live sit with the destructive
-# ops — destructive or guild-notifying.
-# Bot voice PRESENCE (connect/play) is structurally out of scope: a stateful
-# gateway session, not an atomic request/response op.
-#
-# All voice writes ride Member.move_to / Member.edit, which 400 when the
-# target is not connected to voice — Op.__call__ surfaces that HTTPException
-# as the op's uniform error string.
-# ---------------------------------------------------------------------------
-
-
 def _actor_can_see_channel(ctx: OpContext, channel: Any) -> bool:
-    """The channel-visibility policy of _check_channel_visibility, reusable
-    for targets the generic gate can't reach (a member's voice channel, the
-    guild-wide voice walk). Real Members are checked; bare id-holder actors
-    (the MCP frontend's documented accepted risk) always pass."""
     actor = getattr(ctx, "author", None)
     if actor is None or not hasattr(actor, "guild_permissions"):
         return True
@@ -4775,13 +4058,11 @@ def _actor_can_see_channel(ctx: OpContext, channel: Any) -> bool:
         return True
     try:
         return bool(channel.permissions_for(actor).read_messages)
-    except Exception:  # noqa: BLE001 - odd channel types err to hidden
+    except Exception:
         return False
 
 
 def _voice_flags(vs: Any) -> Dict[str, Any]:
-    """The per-member voice flags every voice read returns — one shape, so
-    get_voice_state and list_voice_states can't drift apart."""
     return {
         "mute": bool(getattr(vs, "mute", False)),
         "deaf": bool(getattr(vs, "deaf", False)),
@@ -4816,8 +4097,6 @@ async def get_voice_state(ctx: OpContext, member, guild=None):
     channel = getattr(vs, "channel", None) if vs is not None else None
     if channel is None:
         return {"in_voice": False}
-    # Same policy as list_members: an actor who cannot see the channel gets
-    # in_voice=false rather than a leak of WHERE the member is.
     if not _actor_can_see_channel(ctx, channel):
         return {"in_voice": False}
     return {
@@ -4859,8 +4138,6 @@ async def list_voice_states(ctx: OpContext, guild=None):
     tagged = [(c, "voice") for c in getattr(guild, "voice_channels", [])]
     tagged += [(c, "stage") for c in getattr(guild, "stage_channels", [])]
     for channel, ctype in tagged:
-        # Same visibility policy as search_history's per-hit drop: channels
-        # the invoking user can't see are omitted entirely.
         if not _actor_can_see_channel(ctx, channel):
             continue
         members = []
@@ -4881,8 +4158,6 @@ async def list_voice_states(ctx: OpContext, guild=None):
 
 
 def _require_vocal_channel(channel: Any) -> None:
-    """Voice writes only make sense against voice/stage channels; refuse
-    anything else locally rather than relaying a raw Discord 400."""
     if not isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
         raise ValueError(
             f"Channel {getattr(channel, 'id', '?')} "
@@ -5061,11 +4336,7 @@ async def get_stage_instance(ctx: OpContext, channel):
     }
 
 
-# -- scheduled events -------------------------------------------------------
-
 def _parse_event_time(value: Any, param: str) -> datetime:
-    """ISO-8601 → aware datetime, defaulting naive input to UTC (same
-    lenience as read_dms' 'since'). 'Z' suffix accepted."""
     try:
         dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError as exc:
@@ -5099,7 +4370,6 @@ def serialize_scheduled_event(e: Any) -> Dict[str, Any]:
 
 
 def serialize_scheduled_event_full(e: Any) -> Dict[str, Any]:
-    """The single-event shape: the list row plus url and cover image."""
     cover = getattr(e, "cover_image", None)
     return {
         **serialize_scheduled_event(e),
@@ -5254,8 +4524,6 @@ async def create_scheduled_event(ctx: OpContext, name: str, start_time: str,
         "name": name,
         "start_time": start,
         "entity_type": getattr(discord.EntityType, entity_type),
-        # The API requires a privacy level and guild_only is the only
-        # valid value; discord.py omits it from the payload when unset.
         "privacy_level": discord.PrivacyLevel.guild_only,
         "reason": _op_audit_reason(ctx, "create_scheduled_event", None),
     }
@@ -5353,12 +4621,7 @@ async def edit_scheduled_event(ctx: OpContext, event_id: int,
         reason=_op_audit_reason(ctx, "edit_scheduled_event", None), **kwargs)
 
 
-# -- automod ----------------------------------------------------------------
-
 def _serialize_automod_rule(rule: Any) -> Dict[str, Any]:
-    """Defensive per-field serialization: trigger fields vary by
-    trigger_type, and absent facets serialize as empty/None rather than
-    raising."""
     trigger = getattr(rule, "trigger", None)
     trigger_type = getattr(trigger, "type", None)
     event_type = getattr(rule, "event_type", None)
@@ -5434,21 +4697,6 @@ async def list_automod_rules(ctx: OpContext, guild=None):
     return [_serialize_automod_rule(rule) for rule in rules]
 
 
-# ===========================================================================
-# Destructive / privileged Discord actions.
-#
-# These actions may destroy data, mint credentials or broadcast irreversibly.
-# Like other ops they default off and run only through configured frontends.
-#
-# Snowflake-input rule as everywhere: ids on the wire are strings, results
-# keep ids as ints. Bulk operations cap their batch (bulk_ban <=200 per the
-# API, purge/bulk_delete <=100). Webhooks are resolved against the guild's
-# own webhook list so a foreign id is never edited/deleted/executed blind.
-# ===========================================================================
-
-
-# -- channels ---------------------------------------------------------------
-
 _CHANNEL_KIND_CREATORS = {
     "text": "create_text_channel",
     "voice": "create_voice_channel",
@@ -5459,7 +4707,6 @@ _CHANNEL_KIND_CREATORS = {
 
 
 def _serialize_channel_ref(ch: Any) -> Dict[str, Any]:
-    """The small {id,name,type} ref every channel-CRUD op returns."""
     return {
         "id": getattr(ch, "id", None),
         "name": getattr(ch, "name", None),
@@ -5514,7 +4761,6 @@ async def create_channel(ctx: OpContext, guild, name: str,
                     f"category must be a category channel id, got "
                     f"{type(category).__name__}.")
             kwargs["category"] = category
-        # topic is only valid on text/forum channels.
         if topic is not None and kind in ("text", "forum"):
             kwargs["topic"] = topic
     creator = getattr(guild, creator_name)
@@ -5622,14 +4868,11 @@ async def move_channel(ctx: OpContext, channel, position: Optional[int] = None,
             kwargs["end"] = True
         await channel.move(**kwargs)
     else:
-        # Position-only move: the absolute-position form via edit.
         await channel.edit(position=position, reason=reason)
     return _serialize_channel_ref(channel)
 
 
 def _overwrite_target(guild, target_type: str, target_id: int):
-    """Resolve an overwrite target (a role or a member) IN THIS GUILD, so an
-    overwrite write can never reach an entity outside the confined guild."""
     if target_type == "role":
         target = guild.get_role(target_id)
         if target is None:
@@ -5746,8 +4989,6 @@ async def delete_channel_overwrite(ctx: OpContext, channel, target_type: str,
     }
 
 
-# -- threads (destructive / membership) -------------------------------------
-
 @registry.op(
     "delete_thread",
     'Delete a thread and all its messages. Destructive — edit_thread with '
@@ -5835,11 +5076,8 @@ async def list_private_archived_threads(ctx: OpContext, channel,
     return {"threads": rows, "count": len(rows)}
 
 
-# -- member moderation (kick / ban / prune / role edit) ---------------------
-
-# Discord's bulk-ban and delete_message caps.
 BULK_BAN_MAX = 200
-BAN_DELETE_MESSAGE_SECONDS_MAX = 604800  # 7 days
+BAN_DELETE_MESSAGE_SECONDS_MAX = 604800
 
 
 @registry.op(
@@ -6087,9 +5325,6 @@ async def edit_member_roles(ctx: OpContext, member,
     }
 
 
-# -- message moderation -----------------------------------------------------
-
-# Discord's bulk-delete cap (a single delete_messages / purge batch).
 BULK_DELETE_MAX = 100
 
 
@@ -6291,12 +5526,7 @@ async def clear_reactions(ctx: OpContext, message, emoji: Optional[str] = None):
     return {"message_id": message.id, "cleared_all": True}
 
 
-# -- webhooks ---------------------------------------------------------------
-
 async def _resolve_guild_webhook(guild, webhook_id: int):
-    """Resolve a webhook by id against THIS guild's own webhook list, so an
-    edit/delete/execute can never reach a webhook outside the confined guild.
-    Returns a full Webhook (carrying the token needed to execute/edit)."""
     for w in await guild.webhooks():
         if w.id == webhook_id:
             return w
@@ -6306,8 +5536,6 @@ async def _resolve_guild_webhook(guild, webhook_id: int):
 
 
 def _serialize_webhook_ref(w: Any) -> Dict[str, Any]:
-    """Webhook ref WITHOUT url/token — a bearer credential is never serialized
-    (same rule list_webhooks follows)."""
     return {
         "id": getattr(w, "id", None),
         "name": getattr(w, "name", None),
@@ -6371,7 +5599,6 @@ async def edit_webhook(ctx: OpContext, guild, webhook_id: int,
     if name is not None:
         kwargs["name"] = name
     if channel is not None:
-        # Confine the destination to this guild.
         if getattr(channel, "guild", None) is None or channel.guild.id != guild.id:
             raise ValueError(
                 "edit_webhook destination channel must be in the same guild.")
@@ -6455,8 +5682,6 @@ async def execute_webhook(ctx: OpContext, guild, webhook_id: int,
             "message_id": getattr(sent, "id", None)}
 
 
-# -- guild settings ---------------------------------------------------------
-
 @registry.op(
     "edit_guild_settings",
     'Edit guild-identity settings: name, description, and verification level. '
@@ -6511,8 +5736,6 @@ async def edit_guild_settings(ctx: OpContext, guild,
         "verification_level": str(getattr(guild, "verification_level", None)),
     }
 
-
-# -- automod CRUD -----------------------------------------------------------
 
 _AUTOMOD_TRIGGER_TYPES = {
     "keyword": "keyword",
@@ -6691,8 +5914,6 @@ async def delete_automod_rule(ctx: OpContext, guild, rule_id: int):
     return info
 
 
-# -- scheduled-event delete + stage lifecycle -------------------------------
-
 @registry.op(
     "delete_scheduled_event",
     'Delete/cancel a scheduled event. Destructive — destroys the event and '
@@ -6827,8 +6048,6 @@ async def end_stage(ctx: OpContext, channel):
     return {"channel_id": stage.id, "ended": True}
 
 
-# -- invite delete ----------------------------------------------------------
-
 @registry.op(
     "delete_invite",
     "Delete/revoke one of THIS guild's invites by code. Codes not found in "
@@ -6860,20 +6079,6 @@ async def delete_invite(ctx: OpContext, guild, code: str):
         reason=_op_audit_reason(ctx, "delete_invite", None))
     return {"deleted": True, "code": wanted}
 
-
-# ---------------------------------------------------------------------------
-# Offline schema dump — instantiates the module-level registry and prints
-# every op's generated wire schema WITHOUT a live bot/Discord connection.
-# Documented in the README. Run directly:
-#     python3 -m core.ops
-#
-# This is a VIEWER, not a test: the registry's invariants live in
-# tests/test_ops_registry.py (run with `python -m pytest tests/`). Keeping
-# assertions out of here is deliberate — the previous version imported
-# cogs.gpt to assert on panel chunking, inverting the dependency
-# so core depended on a cog. That check now lives in the test file, where
-# importing a cog is fine.
-# ---------------------------------------------------------------------------
 
 def _print_schemas() -> None:
     print(f"core.ops — {len(registry.names())} ops registered")

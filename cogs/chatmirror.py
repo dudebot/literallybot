@@ -1,4 +1,3 @@
-"""Forward new member posts between explicitly configured text channels."""
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -26,7 +25,6 @@ def validate(source, target, actor=None):
 
 class Picker(discord.ui.Select):
     def __init__(self, panel, row, label, choices, selected):
-        # Reserve the last option for paging on large servers.
         offset = panel.offsets[row]
         options = [discord.SelectOption(label=f"{label} · {name}"[:100], value=str(key),
                                         default=key == selected)

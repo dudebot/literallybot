@@ -8,7 +8,6 @@ DICE_PATTERN = re.compile(r"(?P<rolls>\d+)?d(?P<sides>\d+)", re.IGNORECASE)
 
 
 def smart_split(options):
-    """Split a user-supplied options string on 'or', commas, or whitespace."""
     if re.search(r',? ?\bor\b ?|, ?', options.lower()) is not None:
         values = re.split(r',? ?\bor\b ?|, ?', options.lower())
     elif ' ' in options:
@@ -28,7 +27,6 @@ class RNG(commands.Cog):
         unregister_error_whitelist_hook(self._is_dice_command)
 
     def _is_dice_command(self, ctx, error):
-        """`!2d20` is handled by on_message, not a missing command."""
         prefix = ctx.prefix
         return (bool(prefix) and not ctx.message.author.bot
                 and DICE_PATTERN.fullmatch(ctx.message.content[len(prefix):].strip()) is not None)
@@ -44,7 +42,7 @@ class RNG(commands.Cog):
                 await ctx.send(random.choice(values))
         else:
             await ctx.send("Please provide some options.")
-            
+
     @commands.command(name='order')
     async def order(self, ctx, *, options: str):
         "Randomly orders the given options."
@@ -60,7 +58,7 @@ class RNG(commands.Cog):
     async def handle_dice_roll(self, arg: str) -> str | None:
         match = DICE_PATTERN.fullmatch(arg)
         if not match:
-            return None  # signal that the pattern did not match
+            return None
         roll_count = int(match.group("rolls")) if match.group("rolls") else 1
         sides = int(match.group("sides"))
         if roll_count > 100:
@@ -92,15 +90,12 @@ class RNG(commands.Cog):
 
         for p in prefixes:
             if message.content.startswith(p):
-                # Grab the text after the prefix.
                 content = message.content[len(p):].strip()
-                # Only auto-handle messages that are exactly in the NdX format (no spaces)
                 if " " not in content:
                     result = await self.handle_dice_roll(content)
                     if result is not None:
                         await message.channel.send(result)
                         return
-            
+
 async def setup(bot):
-    """Every cog needs a setup function like this."""
     await bot.add_cog(RNG(bot))

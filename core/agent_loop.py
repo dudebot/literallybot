@@ -1,25 +1,3 @@
-"""In-bot agent-loop frontend over the ops registry ("world pattern").
-
-The second frontend next to core/mcp_server.py: generates pydantic-ai
-`Tool`s mechanically from the registry's typed op declarations so a
-tool-calling model invoked by a mention, reply or `!gpt` can ACTUALLY perform Discord actions
-instead of narrating them. All resolution/permission/serialization comes
-from core/ops.py; the only policy here is the loop's:
-
-- ACTOR: the invoking user's Member (the real commands.Context passes
-  straight through as the OpContext) — never the bot, never guild.me.
-  Only tools the invoking user's configured access allows are built, and
-  that access is re-read at dispatch.
-- IN-GUILD CONFINEMENT: allowed_guild_ids is exactly {ctx.guild.id};
-  id-resolved targets outside the invoking guild are refused.
-- send_message always uses allowed_mentions=none.
-- SELF logs contain only op/actor/surface/status/budget; other ops retain params.
-
-Wired up by cogs/gpt.py when a guild's resolved agent universe (the
-super-admin `agent_ops_whitelist` ceiling narrowed by the per-guild
-`agent_ops_gate`, see core/agent_gate) is non-empty. With no exposed bot tools, GPT uses the same agent runner
-without constructing registry tools.
-"""
 from __future__ import annotations
 
 import logging
@@ -35,15 +13,7 @@ from core.agent_gate import self_call_allowed, resolve_agent_tools, guild_call_d
 from core.llm import AgentRunLimitExceeded
 from core.tool_telemetry import record_run
 
-# Soft tool budget per agentic run, enforced HERE (not via pydantic-ai's
-# UsageLimits) so exhaustion degrades into a model-authored answer instead
-# of an exception. pydantic-ai's tool-call limiter checks a whole parallel
-# batch before running any of it, so it is not used at all: calls past the
-# budget are REFUSED with an answer-now error, and the last few results
-# carry a countdown so the model lands before the cliff. The only hard stop
-# is a model-request limit (budget + 2) for a model that ignores refusals.
 AGENT_TOOL_BUDGET = 8
-# Results start carrying `tool_calls_remaining` when this many are left.
 BUDGET_COUNTDOWN_AT = 3
 
 LAST_CALL_NOTE = (
@@ -64,26 +34,6 @@ def build_agent_tools(ctx: Any, logger: logging.Logger,
                       tool_budget: int = AGENT_TOOL_BUDGET,
                       *, gate_check=None, on_tool_call=None, validity_check=None,
                       trace=None) -> List[Tool]:
-    """Build the pydantic-ai tool list for one agentic `!gpt` run.
-
-    `ctx` is the live commands.Context of the invoking user — it IS the
-    OpContext (duck-typed), so permission gates evaluate the invoking
-    user's real Member, in their real guild.
-
-    `op_names` is the resolved policy set. Guilds support GUILD and SELF;
-    DMs support only SELF with an empty allowed-guild set. SELF policy is
-    checked both here and live at dispatch without privileged bypass.
-
-    `gate_check` re-evaluates the guild's configured access at DISPATCH from
-    live policy, not from a snapshot taken at build time: a setting changed
-    mid-run binds on the next call.
-
-    All tools from one call share a `tool_budget` counter (see the
-    AGENT_TOOL_BUDGET comment above for why enforcement lives here).
-    `on_tool_call` marks a run as unsafe to replay before any dispatch.
-    `trace`, when given, receives one {tool, status, ms} entry per call in
-    dispatch order (see core/tool_telemetry).
-    """
     for name in op_names:
         op = registry.require(name)
         if op.scope not in ({OpScope.GUILD, OpScope.SELF} if ctx.guild else {OpScope.SELF}):
@@ -103,8 +53,6 @@ def _make_agent_tool(op: Op, ctx: Any, allowed: frozenset,
                      gate_check=None, on_tool_call=None, validity_check=None,
                      trace=None) -> Tool:
     async def tool_fn(**raw) -> dict:
-        # Appended at dispatch start so parallel calls keep issue order;
-        # "exception" stands unless dispatch reaches a return.
         entry = {"tool": op.name, "status": "exception"}
         if trace is not None:
             trace.append(entry)
@@ -121,7 +69,6 @@ def _make_agent_tool(op: Op, ctx: Any, allowed: frozenset,
             logger.warning("agent-op %s actor=%s refused: turn invalid", op.name, ctx.author.id)
             entry["status"] = "refused_invalid"
             return {"ok": False, "error": "Turn is no longer valid."}
-        # Re-read configured access before spending budget or resolving IDs.
         denied = (not self_call_allowed(ctx, op) if op.scope == OpScope.SELF else
                   (gate_check or (lambda name: guild_call_denied(ctx, name)))(op.name))
         if denied:
@@ -130,14 +77,12 @@ def _make_agent_tool(op: Op, ctx: Any, allowed: frozenset,
                 op.name, ctx.author.id,
             )
             entry["status"] = "refused_gate"
-            # Only reachable when settings changed mid-run: the tool list
-            # is built from the same policy. Say nothing about access tiers.
             return {"ok": False,
                     "error": f"'{op.name}' is no longer available in this "
                              "conversation. No Discord action was attempted."}
         try:
             path_error = chat_host_path_error(op, raw, ctx.guild)
-        except (ValueError, OSError):  # e.g. a NUL byte in the path
+        except (ValueError, OSError):
             path_error = "Invalid file path."
         if path_error:
             logger.warning("agent-op %s actor=%s refused: host path outside media",
@@ -153,8 +98,6 @@ def _make_agent_tool(op: Op, ctx: Any, allowed: frozenset,
             )
             entry["status"] = "refused_budget"
             return {"ok": False, "error": BUDGET_EXHAUSTED_ERROR}
-        # Identity belt: dispatch resolves by NAME but schema/scope were
-        # captured from `op`; inert while the cog set is fixed at boot (#86).
         if registry.get(op.name) is not op:
             logger.info(
                 "agent-op %s actor=%s REFUSED (op re-registered mid-run)",
@@ -165,8 +108,6 @@ def _make_agent_tool(op: Op, ctx: Any, allowed: frozenset,
                     "error": f"Tool '{op.name}' changed while this run was in "
                              "flight (it was re-registered). Call refused; "
                              "ask again to use the updated tool."}
-        # send_message never pings: enforced by the op itself (see
-        # core/ops.py send_message — never-ping is the registry default).
         result = await registry.call_ids(op.name, ctx, allowed_guild_ids=allowed,
                                          **raw)
         payload = op.result_payload(result)
@@ -198,12 +139,9 @@ async def run_agent_turn(llm, provider_config, api_messages, ctx, tool_names,
                          closing_request, metadata=None, tool_budget=AGENT_TOOL_BUDGET,
                          *, logger=None, gate_check=None, on_tool_call=None,
                          validity_check=None, max_retries=None, log_usage=None):
-    """Execute one turn with one tool set/counter across the run and fallback."""
     logger = logger or ctx.bot.logger
     log_usage = log_usage or (lambda response: log_agentic_usage(logger, response))
     retry_options = {} if max_retries is None else {"max_retries": max_retries}
-    # Snapshot sensitivity before execution: unload/re-registration must not
-    # make a provider exception containing a prior SELF exchange loggable.
     redact_errors = any(registry.get(n) and registry.get(n).scope == OpScope.SELF
                         for n in tool_names)
     try:
@@ -229,23 +167,18 @@ async def _run_agent_turn(llm, provider_config, api_messages, ctx, tool_names,
         gate_check=gate_check, tool_budget=tool_budget, on_tool_call=on_tool_call, validity_check=validity_check,
         trace=trace,
     ) if tool_names else []
-    # Local to this invocation: no registry entry, MCP exposure, or state
-    # shared with other runs. An output function terminates the Agent;
-    # an ordinary function tool would require another model response.
     quiet = False
 
     async def stay_quiet() -> str:
-        """End this turn without an automatic final Discord reply.
-
-        Use when no reply is needed. Complete actions and inspect their
-        results first; do not hide failures that need explanation.
-        Previously sent messages remain. Takes no arguments.
-        """
         nonlocal quiet
         quiet = True
         return ""
 
-    output_type = [str, ToolOutput(stay_quiet, name="stay_quiet")]
+    output_type = [str, ToolOutput(stay_quiet, name="stay_quiet", description=(
+        "End this turn without an automatic final Discord reply.\n\n"
+        "Use when no reply is needed. Complete actions and inspect their\n"
+        "results first; do not hide failures that need explanation.\n"
+        "Previously sent messages remain. Takes no arguments."))]
     available_names = [t.name for t in tools] + ["stay_quiet"]
     logger.info(
         f"agentic gpt run: guild={getattr(ctx.guild, 'id', 'DM')} channel={ctx.channel.id} "
@@ -278,19 +211,11 @@ async def _run_agent_turn(llm, provider_config, api_messages, ctx, tool_names,
                 tools=tools,
                 output_type=output_type,
                 metadata=metadata, **retry_options,
-                # The command text is repeated as the closing user turn so the
-                # actionable instruction is unambiguous even when the channel
-                # scrape attributed the invoking message oddly (e.g. a
-                # bot-authored mention landing in history as an assistant turn).
                 user_prompt=closing_request,
                 max_tool_calls=tool_budget,
             )
             count_usage(response)
         except AgentRunLimitExceeded as error:
-            # Only reachable if the model keeps calling tools after the
-            # budget refusals (pathological). Even then: a model-authored
-            # best-effort answer, never a canned failure string. The request
-            # is repeated without the tool guidance: this run has no tools.
             logger.warning("agentic run hit hard request cap")
             for record in error.usage:
                 add_usage(record)
@@ -360,18 +285,6 @@ MESSAGE_ID_GUIDANCE = (
 
 
 def build_agentic_guidance(tool_names, guild_id=None, channel_id=None):
-    """System-prompt lines for agentic runs: target ids and the loop contract.
-
-    The tools themselves (descriptions with their usage guidance, argument
-    schemas) reach the model as pydantic-ai tool definitions, so they are
-    not listed again here. The contract matches what pydantic-ai does: a
-    response with a tool call runs it and continues; a response without
-    one ends the run and is posted verbatim. Models skip the call and
-    narrate it unless told this plainly (observed live with grok).
-
-    Module-level (not a cog method) so a test harness can import and
-    exercise the exact shipped text without constructing a bot.
-    """
     return [
         "",
         *([

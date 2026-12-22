@@ -122,7 +122,6 @@ class RNG(commands.Cog):
         unregister_error_whitelist_hook(self._is_dice_command)
 
     def _is_dice_command(self, ctx, error):
-        """`!2d20` is handled by on_message, not a missing command."""
         prefix = ctx.prefix
         return (bool(prefix) and not ctx.message.author.bot
                 and DICE_PATTERN.fullmatch(ctx.message.content[len(prefix):].strip()) is not None)
@@ -220,7 +219,3 @@ The global interval applies per destination, source guild, category, command/eve
 exception type, and message. Unknown commands and denials also distinguish users,
 so one user's activity cannot hide another's. Local logs are not rate-limited.
 Failed sends are logged locally and do not consume the next retry's cooldown.
-
-## Test quality and development checks
-
-Moved to [testing.md](testing.md).

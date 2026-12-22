@@ -1,9 +1,3 @@
-"""Registered guild event reports; independent of optional UI/listener cogs.
-
-Producers register in cog_load and unregister in cog_unload. Configuration is
-read per delivery and retained when a producer is disabled. Error reporting has
-its own mandatory routing in core.error_handler and never passes through here.
-"""
 from copy import deepcopy
 from dataclasses import dataclass
 import re
@@ -29,7 +23,6 @@ class EventRegistry:
         self._owners = {}
 
     def register(self, owner, feature, label, categories):
-        """Register a complete feature atomically; IDs are stable config keys."""
         valid = lambda value: bool(re.fullmatch(r"[a-z][a-z0-9_]*", value))
         if not valid(feature) or not label or not categories:
             raise ValueError("Event features need a stable ID, label and categories.")
@@ -64,7 +57,6 @@ def settings(bot, guild):
 
 
 def routes():
-    """The admin surface is derived from the live registrations."""
     result = [("default", "All event reports")]
     seen = set()
     for category in registry.categories():
@@ -83,7 +75,6 @@ def route_settings(config, route):
 
 
 def update_route(bot, guild, route, **changes):
-    """Storage service. Its UI caller must authorize the user first."""
     if route not in dict(routes()):
         raise ValueError("That event category is no longer registered. Reopen log settings.")
     config = settings(bot, guild)
@@ -101,7 +92,6 @@ def update_route(bot, guild, route, **changes):
 
 
 async def report(bot, guild, category_id, text):
-    """Best effort delivery; a missing/failed destination cannot stop actions."""
     category = registry.get(category_id)
     if category is None:
         bot.logger.warning("Unregistered event report %s in guild %s", category_id, guild.id)
@@ -129,6 +119,5 @@ async def report(bot, guild, category_id, text):
             await channel.send(chunk, allowed_mentions=discord.AllowedMentions.none())
         return True
     except Exception:
-        # Local logging only: never recurse into error/Discord delivery.
         bot.logger.exception("Event report delivery failed: %s in guild %s", category_id, guild.id)
         return False

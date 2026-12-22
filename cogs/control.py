@@ -11,19 +11,7 @@ from core.messages import safe_delete
 from core.cog_discovery import cog_name, list_cog_modules, protection_reason
 
 class Control(commands.Cog):
-    """The bot's runtime control plane, superadmin-only: the enable/disable
-    switch over `disabled_cogs`, the global !config editor, restart, and
-    command sync.
-
-    The cog set is FIXED AT BOOT (#86): startup reads `disabled_cogs` and
-    loads the rest, and there is no live load/unload/reload surface. Editing
-    `disabled_cogs` — via `!enable`/`!disable` or the `!cogs` panel — writes
-    config only; the change binds on the next restart. Same doctrine as the
-    MCP tool surface: config edits bind at restart.
-
-    The discovery manifest protects this cog from disabling. Every
-    in-Discord route to re-enable a cog runs through here, so disabling it
-    leaves shell access as the only way back."""
+    """Feature switches, global settings, restart and command sync."""
     def __init__(self, bot):
         self.bot = bot
         self.logger = bot.logger
@@ -33,11 +21,9 @@ class Control(commands.Cog):
         self.logger.info(f'Python {sysv.major}.{sysv.minor}.{sysv.micro} - Discord.py {discord.__version__}')
 
     def check_cog(self, cog):
-        """Resolve bare or historically qualified input to the current module."""
         return f'cogs.{cog_name(cog)}'
 
     def disabled_cogs(self):
-        """Bare lowercase names from the global `disabled_cogs` list."""
         return {cog_name(name)
                 for name in (self.bot.config.get_global("disabled_cogs", []) or [])}
 
@@ -49,8 +35,6 @@ class Control(commands.Cog):
         message = await ctx.send('Listing all cogs...')
         await safe_delete(ctx, self.logger)
         try:
-            # Display keeps the bare cog names (module path stripped).
-            # Unfiltered listing so disabled cogs stay visible, marked.
             disabled = self.disabled_cogs()
             cogs = [mod.rsplit('.', 1)[-1] for mod in list_cog_modules()]
             names = [f'{c} (protected)' if protection_reason(c) else
@@ -99,13 +83,6 @@ class Control(commands.Cog):
                     f'(`!restart`).', delete_after=20)
 
     async def do_restart(self):
-        """Close the gateway and exit; systemd brings the process back.
-
-        THE one exit path. `!restart`/`!kys`/`!shutdown` and the `!cogs`
-        panel's Restart button both call this, so there is exactly one way
-        the bot goes down deliberately — and, since the cog set is fixed at
-        boot (#86), exactly one way a `disabled_cogs` edit takes effect.
-        Raises whatever `bot.close()` raised; callers report it."""
         await self.bot.close()
         sys.exit()
 
@@ -115,16 +92,13 @@ class Control(commands.Cog):
         """Restart the bot and apply pending feature changes."""
         self.logger.info(f"{ctx.author} invoked shutdown")
 
-        # Use different message based on the command used
         if ctx.invoked_with == 'kys':
             restart_message = 'I am sudoku...'
         else:
             restart_message = 'Restarting...'
 
-        # Send message first
         message = await ctx.send(restart_message)
 
-        # Actually shut down
         try:
             await self.do_restart()
         except Exception as exc:
@@ -137,11 +111,6 @@ class Control(commands.Cog):
     @panel_slash_pin()
     @app_commands.check(is_superadmin)
     async def cogs_slash(self, interaction: discord.Interaction):
-        """Ephemeral twin of `!cogs` (#76).
-
-        Authorization is `@app_commands.check(is_superadmin)`. The picker
-        pin is Manage Messages so ordinary members do not see the command;
-        a superadmin who is not a moderator in this guild still has `!cogs`."""
         view = CogsView(self, interaction.user)
         await interaction.response.send_message(
             embed=view.render_embed(), view=view, ephemeral=True)
@@ -153,13 +122,6 @@ class Control(commands.Cog):
     @panel_slash_pin()
     @app_commands.check(is_superadmin)
     async def config_slash(self, interaction: discord.Interaction):
-        """Ephemeral twin of `!config` (#76).
-
-        This panel ENUMERATES global config keys (including API key names).
-        Authorization is `@app_commands.check(is_superadmin)`. The picker
-        pin is Manage Messages so ordinary members do not see the command;
-        a superadmin who is not a moderator in this guild still has
-        `!config`."""
         view = ConfigView(self, interaction.user)
         await interaction.response.send_message(
             embed=view.render_embed(), view=view, ephemeral=True)
@@ -168,8 +130,7 @@ class Control(commands.Cog):
     @commands.command(name="cogs", hidden=True)
     @commands.check(is_superadmin)
     async def cogs_panel(self, ctx):
-        """Open the cog-management panel (the `disabled_cogs` editor). Posts
-        PUBLICLY — use /cogs for a private one (#76)."""
+        """Open the cog-management panel."""
         view = CogsView(self, ctx.author)
         view.message = await ctx.send(embed=view.render_embed(), view=view)
 
@@ -204,7 +165,6 @@ class Control(commands.Cog):
                         content="Cleanup needs to be run in a server.",
                         delete_after=20)
                     return
-                # Sync only explicitly guild-scoped commands. Never clone globals.
                 await self.bot.tree.sync(guild=ctx.guild)
                 result = "Removed legacy slash command copies on this server."
             else:
@@ -235,14 +195,6 @@ class _CogSelect(discord.ui.Select):
 
 
 class CogsView(InvokerOnlyView, discord.ui.View):
-    """Superadmin panel over the disabled_cogs machinery: the slash-native
-    face of !disable/!enable. Single-invoker, ephemeral.
-
-    Toggling writes the global `disabled_cogs` list and NOTHING else — the
-    cog set is fixed at boot (#86). The Restart button is how a pending edit
-    becomes reality, and it goes through Control.do_restart, the same exit
-    path as `!restart`."""
-
     panel_command = "!cogs"
 
     def __init__(self, dev_cog, user):
@@ -259,7 +211,6 @@ class CogsView(InvokerOnlyView, discord.ui.View):
         return sorted(mod.rsplit('.', 1)[-1] for mod in list_cog_modules())
 
     def cog_description(self, name):
-        # Read disabled modules without importing their optional dependencies.
         path = Path(__file__).with_name(f"{name}.py")
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -274,7 +225,6 @@ class CogsView(InvokerOnlyView, discord.ui.View):
         return ""
 
     def cog_state(self, name):
-        """Configured state: what the NEXT boot will do with this cog."""
         if protection_reason(name):
             return 'protected'
         if name in self.dev.disabled_cogs():
@@ -282,8 +232,6 @@ class CogsView(InvokerOnlyView, discord.ui.View):
         return "enabled"
 
     def is_pending(self, name):
-        """True when the configured state disagrees with what is running, so
-        the panel can mark the edits a restart would apply."""
         running = f"cogs.{name}" in self.bot.extensions
         return running != (self.cog_state(name) != "disabled")
 
@@ -308,8 +256,6 @@ class CogsView(InvokerOnlyView, discord.ui.View):
             style=(discord.ButtonStyle.success if state == "disabled"
                    else discord.ButtonStyle.danger),
             row=1, disabled=state in (None, "protected"))
-        # Relabelled once there is something to apply, so the operator can see
-        # from the panel that their edit is still only config.
         restart_label = ("♻ Restart to apply" if self.has_pending()
                          else "♻ Restart bot")
         restart_btn = discord.ui.Button(
@@ -332,8 +278,6 @@ class CogsView(InvokerOnlyView, discord.ui.View):
             if name not in self.cog_names():
                 await interaction.response.send_message('That cog is no longer available.', ephemeral=True)
                 return
-            # Config only. The cog set is fixed at boot (#86): nothing is
-            # loaded or unloaded here, by design.
             disabled = self.dev.disabled_cogs()
             if name in disabled:
                 self._set_disabled_list(disabled - {name})
@@ -351,8 +295,6 @@ class CogsView(InvokerOnlyView, discord.ui.View):
                 return
             self.bot.logger.info(
                 f"{interaction.user} invoked restart via the !cogs panel")
-            # Answer the interaction BEFORE the process goes away — the
-            # gateway close below means no later response could be sent.
             await interaction.response.edit_message(
                 content="Restarting...", embed=None, view=None)
             try:
@@ -405,8 +347,6 @@ class CogsView(InvokerOnlyView, discord.ui.View):
             await interaction.response.edit_message(embed=self.render_embed(), view=self)
 
 
-# Key-name fragments whose global values are secrets: masked in every
-# render and never prefilled into the edit modal.
 _SECRET_KEY_FRAGMENTS = ("API_KEY", "TOKEN", "SECRET", "PASSWORD")
 
 
@@ -415,8 +355,6 @@ def _is_secret_key(key):
 
 
 class _ConfigValueModal(discord.ui.Modal):
-    """Set a global config key. Values are JSON — strings need quotes."""
-
     def __init__(self, panel: "ConfigView", key=None):
         super().__init__(title=f"Edit {key}"[:45] if key else "Add global key")
         self._panel = panel
@@ -424,7 +362,7 @@ class _ConfigValueModal(discord.ui.Modal):
         if key is None:
             current = ""
         elif _is_secret_key(key):
-            current = ""   # never surface a stored secret, even to its editor
+            current = ""
         else:
             current = json.dumps(self._panel.bot.config.get_global(key), indent=None)
         self.key_input = discord.ui.TextInput(
@@ -482,10 +420,6 @@ class _ConfigKeySelect(discord.ui.Select):
 
 
 class ConfigView(InvokerOnlyView, discord.ui.View):
-    """Superadmin editor over configs/global.json. Values render as JSON;
-    secret-looking keys are masked and never prefilled. Deleting requires a
-    second, relabeled click."""
-
     panel_command = "!config"
 
     def __init__(self, dev_cog, user):
@@ -603,5 +537,4 @@ class ConfigView(InvokerOnlyView, discord.ui.View):
 
 
 async def setup(bot):
-    """Every cog needs a setup function like this."""
     await bot.add_cog(Control(bot))
