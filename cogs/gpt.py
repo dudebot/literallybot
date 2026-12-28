@@ -6,15 +6,18 @@ import logging
 import asyncio
 from weakref import WeakValueDictionary
 import os
+import math
 import re
 import time
-from collections import deque, OrderedDict
+from collections import OrderedDict
 from typing import Dict, List, Optional, Any
 
 from core.panels import InvokerOnlyView, panel_slash_pin
 from core.permissions import is_admin, is_superadmin
 from core.messages import recursive_split, sanitize_outbound_text
 from core.llm import LLMClient, PROVIDER_ALIASES, DEFAULT_PROVIDER, REASONING_LEVELS
+from core.llm.usage import configured_prices, is_free, token_prices
+from core.ai_budget import DAY, DEFAULT_LIMITS, HOUR, LIMITS_KEY, SpendLedger
 from core.ops import ORIGIN_COG, ORIGIN_CORE, OpContext, OpScope, registry
 from core.agent_gate import agent_universe, resolve_agent_tools, guild_call_denied
 from core.agent_loop import (run_agent_turn, log_agentic_usage,
@@ -64,27 +67,15 @@ def guild_tool_budget(config, ctx):
     return max(1, min(TOOL_BUDGET_VALUES[-1], value))
 
 
-COOLDOWN_TIERS = (
-    ("cheap", 1.0, 2),
-    ("standard", 5.0, 8),
-    ("pricy", float("inf"), 20),
-)
-_UNSET_COST_SECONDS = 20
-DEFAULT_COOLDOWN_WINDOWS = ((1, 1), (10, 15), (100, 150), (300, 4320))
-
-
-def cooldown_tier_for_cost(cost_per_mtok_output, tier_bases=None):
-    def base_for(label, default):
-        return (tier_bases or {}).get(label, default)
-
-    if cost_per_mtok_output is None:
-        return ("pricy", base_for("pricy", _UNSET_COST_SECONDS))
-    for label, bound, seconds in COOLDOWN_TIERS:
-        if cost_per_mtok_output < bound:
-            return (label, base_for(label, seconds))
-    return ("pricy", base_for("pricy", _UNSET_COST_SECONDS))
-
-
+def refusal_text(refusal) -> str:
+    server = refusal.scope == "server"
+    if refusal.reason == "zero":
+        return (f"The AI budget {'for this server' if server else 'for all servers'} is set to zero, "
+                "so try again once the bot operator raises it.")
+    when = f"try again <t:{refusal.retry_at}:R>."
+    if refusal.reason == "busy":
+        return f"I'm still working on other replies here; {when}" if server else f"I'm busy right now; {when}"
+    return f"{'This server has' if server else 'I have'} used up the AI budget for now; {when}"
 
 
 class Gpt(commands.Cog):
@@ -93,8 +84,9 @@ class Gpt(commands.Cog):
         self.bot = bot
         self.logger = bot.logger
         self.provider_aliases = PROVIDER_ALIASES
-        self.llm = LLMClient(self.bot.config, logger=self.logger)
-        self._call_history: Dict[int, deque] = {}
+        self.llm = LLMClient(self.bot.config, logger=self.logger, on_usage=self._charge)
+        self.ledger = SpendLedger(self.bot.config, self.logger)
+        self._asking = set()
         self._history_windows = HistoryWindows()
         self._channel_locks = WeakValueDictionary()
         self._image_cache = ImageCache(logger=self.logger)
@@ -108,61 +100,6 @@ class Gpt(commands.Cog):
 
     def _resolve_bot_tools(self, ctx) -> List[str]:
         return resolve_agent_tools(ctx)
-
-    def cooldown_config(self):
-        raw_bases = self.bot.config.get(None, "cooldown_tier_bases", scope="global") or {}
-        bases = {}
-        for label, _bound, default in COOLDOWN_TIERS:
-            try:
-                bases[label] = max(0.0, float(raw_bases.get(label, default)))
-            except (TypeError, ValueError):
-                bases[label] = default
-
-        raw_windows = self.bot.config.get(None, "cooldown_windows", scope="global")
-        windows = []
-        if isinstance(raw_windows, list):
-            try:
-                windows = sorted((int(c), float(m)) for c, m in raw_windows)
-                if not windows or any(c < 1 or m <= 0 for c, m in windows):
-                    windows = []
-            except (TypeError, ValueError):
-                windows = []
-        if not windows:
-            windows = list(DEFAULT_COOLDOWN_WINDOWS)
-        return bases, windows
-
-    def _check_cooldown(self, ctx):
-        if getattr(ctx, "guild", None) is None:
-            return None
-        if is_superadmin(self.bot.config, ctx.author.id):
-            return None
-        cost = self._current_model_info(ctx).get("cost_per_mtok_output")
-        bases, windows = self.cooldown_config()
-        label, base = cooldown_tier_for_cost(cost, bases)
-        if base <= 0:
-            return None
-        now = time.monotonic()
-        hist = self._call_history.setdefault(ctx.guild.id, deque())
-        horizon = max(m for _c, m in windows) * base
-        while hist and now - hist[0] > horizon:
-            hist.popleft()
-        worst = 0.0
-        for count, mult in windows:
-            period = mult * base
-            recent = [t for t in hist if now - t <= period]
-            if len(recent) >= count:
-                worst = max(worst, recent[-count] + period - now)
-        if worst > 0:
-            return worst
-        hist.append(now)
-        return None
-
-    def _refund_last_call(self, ctx):
-        if getattr(ctx, "guild", None) is None:
-            return
-        hist = self._call_history.get(ctx.guild.id)
-        if hist:
-            hist.pop()
 
     def get_provider_config(self, ctx) -> Dict[str, Any]:
         return self.llm.get_provider_config(ctx)
@@ -437,19 +374,41 @@ class Gpt(commands.Cog):
     async def process_askgpt(self, ctx, question: str):
         key = (getattr(ctx.guild, "id", "DM"), ctx.channel.id)
         lock = self._channel_locks.setdefault(key, asyncio.Lock())
-        async with lock:
+        asker = (key[0], ctx.author.id)
+        exempt = is_superadmin(self.bot.config, ctx.author.id)
+        if asker in self._asking and not exempt:
+            await ctx.send("One at a time, please; ask again once I've answered your last message.",
+                           delete_after=10)
+            return
+        self._asking.add(asker)
+        try:
+            async with lock:
+                await self._answer_within_budget(ctx, question, exempt)
+        finally:
+            self._asking.discard(asker)
+
+    async def _answer_within_budget(self, ctx, question: str, exempt: bool):
+        pc = self.get_provider_config(ctx)
+        if is_free(pc.provider, pc.model, self._current_model_info(ctx)):
             await self._process_askgpt(ctx, question)
+            return
+        refusal = None if exempt else self.ledger.refusal(ctx.guild.id)
+        if refusal is not None:
+            self.logger.info("AI reply refused: guild=%s actor=%s scope=%s reason=%s",
+                             ctx.guild.id, ctx.author.id, refusal.scope, refusal.reason)
+            await ctx.send(refusal_text(refusal), delete_after=60)
+            return
+        hold = self.ledger.hold(ctx.guild.id)
+        try:
+            await self._process_askgpt(ctx, question)
+        finally:
+            self.ledger.release(hold)
+
+    def _charge(self, usage, metadata):
+        guild = str((metadata or {}).get("guild"))
+        self.ledger.charge(int(guild) if guild.isdigit() else None, usage)
 
     async def _process_askgpt(self, ctx, question: str):
-        remaining = self._check_cooldown(ctx)
-        if remaining is not None:
-            await ctx.send(
-                f"Give me {remaining:.0f}s.",
-                delete_after=remaining + 2,
-                mention_author=False,
-            )
-            return
-
         async with ctx.typing():
             provider_config = self.get_provider_config(ctx)
 
@@ -522,7 +481,6 @@ class Gpt(commands.Cog):
             except Exception as e:
                 self.logger.error("AI request to %s failed: %s", provider_config['provider'],
                                   self.llm.error_details(e))
-                self._refund_last_call(ctx)
                 await ctx.send("The AI request failed; the bot operator can find the details in the log.")
                 return
 
@@ -584,7 +542,7 @@ class Gpt(commands.Cog):
             return "✅ No key required (local)"
         return "✅ Key configured" if has_key else "❌ No API key"
 
-    def _do_addmodel(self, ctx, model_name: str, provider: Optional[str], cost: Optional[float], max_tokens: Optional[int]) -> str:
+    def _do_addmodel(self, ctx, model_name: str, provider: Optional[str], prices: Optional[tuple], max_tokens: Optional[int]) -> str:
         config = self.bot.config
 
         if provider is None:
@@ -605,8 +563,8 @@ class Gpt(commands.Cog):
             return f"Model '{model_name}' already exists for {provider}. Remove it first if you want to update it."
 
         model_config = {}
-        if cost is not None:
-            model_config["cost_per_mtok_output"] = cost
+        if prices is not None:
+            model_config["cost_per_mtok_input"], model_config["cost_per_mtok_output"] = prices
         if max_tokens:
             model_config["max_completion_tokens"] = max_tokens
 
@@ -616,9 +574,7 @@ class Gpt(commands.Cog):
 
         self.llm.set_all_providers(all_providers)
 
-        tier, base = cooldown_tier_for_cost(cost, self.cooldown_config()[0])
-        cost_str = "unset → pricy" if cost is None else f"${cost:g}/Mtok out"
-        return f"Added model '{model_name}' to {provider_info['name']} ({cost_str}, {tier} tier: {base:g}s burst spacing)"
+        return f"Added model '{model_name}' to {provider_info['name']}."
 
     def _do_removemodel(self, ctx, model_name: str, provider: Optional[str]) -> str:
         config = self.bot.config
@@ -669,7 +625,7 @@ class Gpt(commands.Cog):
         return f"Default model for {provider} is now {model}."
 
     def _do_editmodel(self, model_name: str, provider: str,
-                      cost: Optional[float], max_tokens: Optional[int]) -> str:
+                      prices: Optional[tuple], max_tokens: Optional[int]) -> str:
         all_providers = self.llm.get_all_providers()
         if provider not in all_providers:
             return f"Unknown provider '{provider}'"
@@ -678,10 +634,11 @@ class Gpt(commands.Cog):
             return f"Model '{model_name}' not found in {provider}"
 
         mcfg = models_dict[model_name] if isinstance(models_dict[model_name], dict) else {}
-        if cost is None:
+        if prices is None:
+            mcfg.pop("cost_per_mtok_input", None)
             mcfg.pop("cost_per_mtok_output", None)
         else:
-            mcfg["cost_per_mtok_output"] = cost
+            mcfg["cost_per_mtok_input"], mcfg["cost_per_mtok_output"] = prices
         if max_tokens is None:
             mcfg.pop("max_completion_tokens", None)
         else:
@@ -689,10 +646,7 @@ class Gpt(commands.Cog):
         models_dict[model_name] = mcfg
         self.llm.set_all_providers(all_providers)
 
-        tier, base = cooldown_tier_for_cost(mcfg.get("cost_per_mtok_output"),
-                                            self.cooldown_config()[0])
-        cost_str = "unset → pricy" if cost is None else f"${cost:g}/Mtok out"
-        return f"Updated '{model_name}' ({cost_str}, {tier} tier: {base:g}s burst spacing)"
+        return f"Updated '{model_name}'."
 
     async def _do_setreasoning(self, ctx, provider: str, model: str, level: Optional[str]) -> str:
         async with self._reasoning_lock:
@@ -845,31 +799,6 @@ class Gpt(commands.Cog):
             f"Removed provider '{provider_id}'"
             + (" and its stored API key." if had_key else ".")
         )
-
-    async def cog_load(self):
-        self._seed_model_costs()
-
-    def _seed_model_costs(self):
-        from core.llm.usage import known_output_price
-        from core.llm.client import set_all_providers
-        config = self.bot.config
-        providers = config.get_global("ai_providers")
-        if not providers:
-            return
-        seeded = 0
-        for pid, pinfo in providers.items():
-            for model_name, mcfg in pinfo.get("models", {}).items():
-                if not isinstance(mcfg, dict) or "cost_per_mtok_output" in mcfg:
-                    continue
-                price = known_output_price(pid, model_name)
-                if price is not None:
-                    mcfg["cost_per_mtok_output"] = price
-                    seeded += 1
-        if seeded:
-            set_all_providers(config, providers)
-            config.flush()
-            self.logger.info("gpt: seeded cost_per_mtok_output on %d model(s)",
-                             seeded)
 
     @commands.command(name="gpt")
     @commands.guild_only()
@@ -1109,50 +1038,37 @@ class _AddProviderModal(discord.ui.Modal, title="Add OpenAI-compatible provider"
         await self._panel.rerender(interaction)
 
 
-_TIER_REPRESENTATIVE_COST = {"cheap": 0.5, "standard": 2.5, "pricy": None}
-
-
 class _ModelModal(discord.ui.Modal):
     def __init__(self, view: "AiSettingsView", *, edit: bool):
         self._panel = view
         self._edit = edit
-        bases, _ = view.gpt.cooldown_config()
         if edit:
             super().__init__(title=f"Edit {view.mgmt_model}"[:45])
             providers = view.gpt.llm.get_all_providers()
             mcfg = providers.get(view.mgmt_provider, {}).get("models", {}).get(view.mgmt_model, {})
             if not isinstance(mcfg, dict):
                 mcfg = {}
-            cost_default = mcfg.get("cost_per_mtok_output")
+            prices = configured_prices(mcfg)
             tokens_default = mcfg.get("max_completion_tokens")
         else:
             super().__init__(title=f"Add model to {view.mgmt_provider}"[:45])
-            cost_default = None
+            prices = None
             tokens_default = None
             self.model_name = discord.ui.TextInput(
                 label="Model id (as the provider API expects)",
                 required=True, max_length=100)
             self.add_item(self.model_name)
-        current_tier, _ = cooldown_tier_for_cost(cost_default, bases)
-        self.tier = discord.ui.Select(
-            min_values=1, max_values=1,
-            options=[
-                discord.SelectOption(
-                    label=f"{label} — {'under $1' if label == 'cheap' else '$1–5' if label == 'standard' else '$5+ or unknown'}/Mtok",
-                    value=label,
-                    description=f"{_fmt_secs(bases[label])} between messages",
-                    default=(label == current_tier))
-                for label, _bound, _default in COOLDOWN_TIERS
-            ])
-        self.add_item(discord.ui.Label(
-            text="Price bracket (sets the rate limit)", component=self.tier))
-        self.cost = discord.ui.TextInput(
-            label="Exact $/Mtok output (optional, overrides)", required=False,
-            max_length=16, default="" if cost_default is None else f"{cost_default:g}")
+        self.input_price, self.output_price = (
+            discord.ui.TextInput(
+                label=f"{name} $/Mtok (if no cost is reported)", required=False, max_length=16,
+                placeholder="Blank = built-in price, if known",
+                default="" if prices is None else f"{prices[index]:g}")
+            for name, index in (("Input", 0), ("Output", 2)))
         self.max_tokens = discord.ui.TextInput(
             label="Max completion tokens (blank = default)", required=False,
             max_length=16, default="" if tokens_default is None else str(tokens_default))
-        self.add_item(self.cost)
+        self.add_item(self.input_price)
+        self.add_item(self.output_price)
         self.add_item(self.max_tokens)
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -1160,26 +1076,76 @@ class _ModelModal(discord.ui.Modal):
             await interaction.response.send_message("Requires superadmin.", ephemeral=True)
             return
         try:
-            cost = float(str(self.cost.value).strip()) if str(self.cost.value).strip() else None
+            prices = tuple(_usd_field(field) for field in (self.input_price, self.output_price))
+            if (prices[0] is None) != (prices[1] is None):
+                raise ValueError
+            prices = None if prices[0] is None else prices
             max_tokens = int(str(self.max_tokens.value).strip()) if str(self.max_tokens.value).strip() else None
         except ValueError:
-            self._panel.flash("⚠ Cost must be a number and max tokens an integer — nothing saved.")
+            self._panel.flash("⚠ Enter both prices or neither, and max tokens as a whole number — nothing saved.")
             await self._panel.rerender(interaction)
             return
-        if cost is None:
-            tier = self.tier.values[0] if self.tier.values else "pricy"
-            cost = _TIER_REPRESENTATIVE_COST.get(tier)
         gpt = self._panel.gpt
         if self._edit:
             result = gpt._do_editmodel(self._panel.mgmt_model,
-                                       self._panel.mgmt_provider, cost, max_tokens)
+                                       self._panel.mgmt_provider, prices, max_tokens)
         else:
             name = str(self.model_name.value).strip()
             result = gpt._do_addmodel(interaction, name,
-                                      self._panel.mgmt_provider, cost, max_tokens)
+                                      self._panel.mgmt_provider, prices, max_tokens)
             if result.startswith("Added"):
                 self._panel.mgmt_model = name
         self._panel.flash(result)
+        await self._panel.rerender(interaction)
+
+
+def _usd_field(field) -> Optional[float]:
+    text = str(field.value).strip().lstrip("$")
+    if not text:
+        return None
+    value = float(text)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError
+    return value
+
+
+class _BudgetModal(discord.ui.Modal):
+    def __init__(self, view: "AiSettingsView", *, everywhere: bool):
+        super().__init__(title="AI budget" if everywhere else f"AI budget for {view.guild.name}"[:45])
+        self._panel = view
+        self._guild_id = None if everywhere else view.guild.id
+        stored = view.bot.config.get(self._guild_id, LIMITS_KEY)
+        stored = stored if isinstance(stored, dict) else {}
+        labels = {"server_hour": "Each server, $ per hour" if everywhere else "This server, $ per hour",
+                  "server_day": "Each server, $ per 24 hours" if everywhere else "This server, $ per 24 hours"}
+        if everywhere:
+            labels["bot_day"] = "All servers together, $ per 24 hours"
+        defaults = DEFAULT_LIMITS if everywhere else view.gpt.ledger.limits(None)
+        self.inputs = {}
+        for name, label in labels.items():
+            self.inputs[name] = discord.ui.TextInput(
+                label=label, required=False, max_length=12,
+                placeholder=f"Blank = {defaults[name]:g}",
+                default=f"{stored[name]:g}" if isinstance(stored.get(name), (int, float)) else "")
+            self.add_item(self.inputs[name])
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not is_superadmin(interaction):
+            await interaction.response.send_message("Requires superadmin.", ephemeral=True)
+            return
+        try:
+            limits = {name: _usd_field(field) for name, field in self.inputs.items()}
+        except ValueError:
+            self._panel.flash("⚠ Limits must be dollar amounts of 0 or more — nothing saved.")
+            await self._panel.rerender(interaction)
+            return
+        limits = {name: value for name, value in limits.items() if value is not None}
+        config = self._panel.bot.config
+        if limits:
+            config.set(self._guild_id, LIMITS_KEY, limits)
+        else:
+            config.rem(self._guild_id, LIMITS_KEY)
+        self._panel.flash("AI budget saved.")
         await self._panel.rerender(interaction)
 
 
@@ -1211,7 +1177,7 @@ class _HistorySettingsModal(discord.ui.Modal, title="Conversation history"):
         await panel.rerender(interaction)
 
 
-class _CacheSettingsModal(discord.ui.Modal, title="Model input price and cache"):
+class _CacheSettingsModal(discord.ui.Modal, title="Model input cache"):
     def __init__(self, view):
         super().__init__()
         self._panel = view
@@ -1219,18 +1185,12 @@ class _CacheSettingsModal(discord.ui.Modal, title="Model input price and cache")
         models = view.gpt.llm.get_all_providers()[self.provider].get("models", {})
         mcfg = models.get(self.model, {})
         ratio, ttl = cache_policy(mcfg)
-        price = mcfg.get("cost_per_mtok_input")
-        self.price = discord.ui.TextInput(
-            label="Input $/Mtok (optional, for cost estimates)", required=False,
-            max_length=16, default="" if price is None else f"{price:g}")
         self.ratio = discord.ui.TextInput(label="Cached input price (% of full price)", default=f"{ratio * 100:g}")
         self.ttl = discord.ui.TextInput(label="Assumed cache lifetime in seconds (0=off)", default=f"{ttl:g}")
-        self.add_item(self.price)
         self.add_item(self.ratio)
         self.add_item(self.ttl)
 
     async def on_submit(self, interaction):
-        import math
         panel = self._panel
         if interaction.user.id != panel.invoker_id or not is_superadmin(interaction):
             panel.bot.logger.warning("AI model cache settings denied actor=%s", interaction.user.id)
@@ -1238,14 +1198,12 @@ class _CacheSettingsModal(discord.ui.Modal, title="Model input price and cache")
             return
         try:
             ratio, ttl = float(self.ratio.value) / 100, float(self.ttl.value)
-            price = float(self.price.value) if str(self.price.value).strip() else None
             if not (math.isfinite(ratio) and 0 <= ratio <= 1
-                    and math.isfinite(ttl) and 0 <= ttl <= 86400
-                    and (price is None or (math.isfinite(price) and price >= 0))):
+                    and math.isfinite(ttl) and 0 <= ttl <= 86400):
                 raise ValueError
         except ValueError:
             await interaction.response.send_message(
-                "Cached price must be 0–100%, lifetime 0–86400 seconds, input price a number.", ephemeral=True)
+                "Cached price must be 0–100% and lifetime 0–86400 seconds.", ephemeral=True)
             return
         providers = panel.gpt.llm.get_all_providers()
         models = providers.get(self.provider, {}).get("models", {})
@@ -1253,10 +1211,6 @@ class _CacheSettingsModal(discord.ui.Modal, title="Model input price and cache")
             await interaction.response.send_message("That model was removed. Reopen settings.", ephemeral=True)
             return
         models[self.model].update(cache_input_ratio=ratio, cache_ttl_seconds=ttl)
-        if price is None:
-            models[self.model].pop("cost_per_mtok_input", None)
-        else:
-            models[self.model]["cost_per_mtok_input"] = price
         panel.gpt.llm.set_all_providers(providers)
         await panel.rerender(interaction)
 
@@ -1369,14 +1323,6 @@ class _NicknameModal(discord.ui.Modal, title="Set bot nickname"):
                 "I don't have permission to change my nickname here.", ephemeral=True)
             return
         await self._panel.rerender(interaction)
-
-
-def _fmt_secs(s: float) -> str:
-    if s < 120:
-        return f"{s:g}s"
-    if s < 7200:
-        return f"{s / 60:g}min"
-    return f"{s / 3600:.1f}h"
 
 
 class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
@@ -1553,7 +1499,10 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
             self._add_gate_sections()
             self.add_item(self._row(self._ai_toggle_button(),
                                     self._personality_button(),
-                                    self._nickname_button()))
+                                    self._nickname_button(),
+                                    *([self._crud_button(
+                                        "💵 AI budget", opener=lambda: _BudgetModal(self, everywhere=False))]
+                                      if self.is_super else [])))
         elif self.page == "agentops":
             self._add_tool_sections(
                 self._sections(scope={OpScope.GUILD, OpScope.SELF}), self._whitelist_names(),
@@ -1587,6 +1536,8 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
                 self._crud_button("🗑 Remove provider",
                                   style=discord.ButtonStyle.danger,
                                   opener=lambda: _RemoveProviderModal(self)),
+                self._crud_button("💵 AI budget",
+                                  opener=lambda: _BudgetModal(self, everywhere=True)),
             ))
         elif self.page == "mcp":
             self._add_tool_sections(
@@ -1617,8 +1568,18 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
             f"**AI replies:** {'ON' if self._ai_enabled() else 'OFF'}\n"
             f"**Provider / model:** {self.provider} / **{self.model}**\n"
             f"**History:** {minimum}–{maximum} messages "
-            f"(grows toward {maximum} while cached, then drops to {minimum})"
+            f"(grows toward {maximum} while cached, then drops to {minimum})\n"
+            f"**AI budget:** {self._budget_text()}"
         )
+
+    def _budget_text(self):
+        ledger, guild_id = self.gpt.ledger, self.guild.id
+        limits = ledger.limits(guild_id)
+        text = (f"${ledger.spent(HOUR, guild_id):.2f} of ${limits['server_hour']:.2f} in the last hour · "
+                f"${ledger.spent(DAY, guild_id):.2f} of ${limits['server_day']:.2f} in the last 24 hours")
+        if ledger.spent(DAY) >= limits["bot_day"]:
+            text += "\n⚠ The budget shared by all servers is used up."
+        return text
 
     def _agentops_text(self):
         wl = self._whitelist_names()
@@ -1643,30 +1604,25 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
         pid = self.mgmt_provider
         info = all_providers.get(pid, {})
         default_model = info.get("default_model")
-        bases, _windows = self.gpt.cooldown_config()
         rows = []
         for m, mcfg in info.get("models", {}).items():
             if not isinstance(mcfg, dict):
                 mcfg = {}
-            cost = mcfg.get("cost_per_mtok_output")
-            tier, _base = cooldown_tier_for_cost(cost, bases)
+            prices = token_prices(pid, m, mcfg)
             rows.append((
                 f"{m}{' (default)' if m == default_model else ''}",
-                "—" if cost is None else f"{cost:g}",
-                tier,
+                "?" if prices is None else f"{prices[0]:g}/{prices[2]:g}",
                 mcfg.get("reasoning_effort") or "default",
                 str(mcfg.get("max_completion_tokens", "—")),
             ))
         if rows:
             name_w = max(len(r[0]) for r in rows)
-            cost_w = max(len("$/Mtok"), max(len(r[1]) for r in rows))
-            tier_w = max(len("tier"), max(len(r[2]) for r in rows))
-            level_w = max(len("reasoning"), max(len(r[3]) for r in rows))
-            header = (f"{'model'.ljust(name_w)}  {'$/Mtok'.rjust(cost_w)}  {'tier'.ljust(tier_w)}  "
+            cost_w = max(len("$in/out"), max(len(r[1]) for r in rows))
+            level_w = max(len("reasoning"), max(len(r[2]) for r in rows))
+            header = (f"{'model'.ljust(name_w)}  {'$in/out'.rjust(cost_w)}  "
                       f"{'reasoning'.ljust(level_w)}  max_tok")
             body_lines = [
-                f"{r[0].ljust(name_w)}  {r[1].rjust(cost_w)}  {r[2].ljust(tier_w)}  "
-                f"{r[3].ljust(level_w)}  {r[4]}"
+                f"{r[0].ljust(name_w)}  {r[1].rjust(cost_w)}  {r[2].ljust(level_w)}  {r[3]}"
                 for r in rows
             ]
             table = "```\n" + "\n".join([header] + body_lines) + "\n```"
@@ -1674,6 +1630,7 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
                 table = table[:1780].rstrip() + "\n…```"
         else:
             table = "*no models*"
+        limits = self.gpt.ledger.limits(None)
         overview = " · ".join(
             f"{p} {'✅' if self.gpt.provider_key_status(p, pi).startswith('✅') else '❌'}"
             f" ({len(pi.get('models', {}))})"
@@ -1684,6 +1641,11 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
             "Global catalog — changes here affect every server this bot is in.\n"
             f"**{info.get('name', pid)} ({pid})** — {info.get('base_url') or '*built-in provider*'}\n"
             f"{table}\n"
+            "Prices are per million tokens and used only when the provider does not report "
+            "what a request cost; `?` counts at the highest known price.\n"
+            f"**AI budget:** ${self.gpt.ledger.spent(DAY):.2f} of ${limits['bot_day']:.2f} in the last "
+            f"24 hours for all servers; each server gets ${limits['server_hour']:.2f} per hour and "
+            f"${limits['server_day']:.2f} per 24 hours unless it has its own.\n"
             f"**All providers (key · models):** {overview}"
         )
 

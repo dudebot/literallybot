@@ -43,7 +43,7 @@ def main():
     print("outcomes: " + ", ".join(f"{k}={v}" for k, v in
                                    Counter(r.get('outcome') for r in runs).most_common()))
 
-    print("\nper model                     runs  calls/run  requests/run  prompt_tok  cached%  completion_tok  cost_usd")
+    print("\nper model                     runs  calls/run  requests/run  prompt_tok  cached%  completion_tok  cost_usd  reported%")
     by_model = defaultdict(list)
     for r in runs:
         by_model[r.get('model')].append(r)
@@ -53,12 +53,14 @@ def main():
         prompt = sum(r['prompt_tokens'] for r in counted)
         cached = (f"{100 * sum(r['cached_prompt_tokens'] for r in counted) / prompt:.0f}"
                   if prompt else '-')
-        costs = [r.get('est_cost_usd') for r in counted]
-        cost = f"{sum(costs):.4f}" if counted and None not in costs else '-'
+        costs = [r['cost_usd'] for r in counted if 'cost_usd' in r]
+        cost = f"{sum(costs):.4f}" if costs else '-'
+        reported = (f"{100 * sum(r['cost_source'] == 'reported' for r in counted if 'cost_usd' in r) / len(costs):.0f}"
+                    if costs else '-')
         print(f"  {str(model)[:28]:<28}{len(rows):>5}"
               f"{statistics.mean(len(r.get('calls', [])) for r in rows):>11.2f}"
               f"{med('requests'):>14}{med('prompt_tokens'):>12}{cached:>9}"
-              f"{med('completion_tokens'):>16}{cost:>10}")
+              f"{med('completion_tokens'):>16}{cost:>10}{reported:>11}")
 
     print("\nper tool                      calls   ok  err  refused  median_ms")
     by_tool = defaultdict(list)

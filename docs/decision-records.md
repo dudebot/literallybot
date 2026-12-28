@@ -44,7 +44,7 @@ API). Since then:
 
 ### Amendment: AI-surface rework (2026-07-10)
 
-*(Superseded by Owner-tier pass + two-tier agent permission model: 89 → 125 ops (2026-08-20) for tool exposure and by the cooldown correction below.)*
+*(Superseded by Owner-tier pass + two-tier agent permission model: 89 → 125 ops (2026-08-20) for tool exposure.)*
 
 `70ad081` reworked the surfaces the sweep above described; where they
 conflict, this entry wins:
@@ -60,14 +60,9 @@ conflict, this entry wins:
   its word-list fired on ordinary replies and caused duplicate answers. The
   agentic prompt now encourages rather than forces tool use; the only hard
   rule kept is "never claim a tool ran when it didn't."
-- Per-model cooldown is driven by `cost_per_mtok_output` ($/1M output
-  tokens) → three tiers (cheap <$1 = 10s, standard <$5 = 45s, pricy = 300s),
-  enforced by a manual per-guild min-interval check. `timeout_multiplier`
-  survives in the schema but is no longer read; the old flat
-  `@commands.cooldown` decorator (240s, display-only multiplier) is gone.
 - UsageTracker stays deleted (reaffirming `0e63bd0`'s YAGNI call). The
   branch `fix/post-sprint-seams` wiring that revived it was NOT merged. Per-call
-  cost visibility is the INFO-level `est_cost_usd` log line on agentic runs.
+  cost visibility is the INFO-level `llm_usage` log line.
 
 ### Amendment: narrated-call backstop returns, redesigned (2026-07-21)
 
@@ -98,18 +93,6 @@ code. The real surfaces are the panel commands `!aisettings` and its ephemeral
 slash twin `/aisettings`; API keys are entered through that panel's modal, never
 as a slash parameter. Read every historical `/ai settings` reference in this file
 as `!aisettings`.
-
-### Correction: cooldown tier numbers (2026-08-11)
-
-The 2026-07-10 amendment records "cheap <$1 = 10s, standard <$5 = 45s, pricy =
-300s" against a flat per-guild min-interval. Both the numbers and the mechanism
-are superseded by the nested-window ladder. Live values (`cogs/gpt.py`
-`COOLDOWN_TIERS` / `DEFAULT_COOLDOWN_WINDOWS`): base periods **2s / 8s / 20s**
-for cheap / standard / pricy, with the shared window ladder `1 per 1x · 10 per
-15x · 100 per 150x · 300 per 4320x` — a message must have room in *every*
-window. The cost thresholds (<$1, <$5, catch-all) are unchanged. Tunable via the
-global keys `cooldown_tier_bases` / `cooldown_windows`; there is no panel
-surface for them since the 2026-08 UX pass.
 
 ### Correction: ai_admin.py merged into gpt.py (2026-08)
 
@@ -609,3 +592,15 @@ provider returned plain text anyway and runs errored.
 
 **Startup.** A prompted token that Discord rejects exits 1 without saving and
 without re-prompting; a closed client cannot be run again.
+
+**AI limits are dollars, not message counts (2026-12-27).** xAI and OpenRouter
+report what each request cost, so the bot adds up real spend per server and
+refuses when a budget is used up. Tokens are priced only for providers that
+report nothing. Budgets are rolling windows, so nobody can spend twice around
+midnight and the retry time is exact. The defaults ($1 an hour and $3 a day per
+server, $5 a day for the bot) come from 209 priced turns between 2026-11-02 and
+2026-12-25: the busiest server spent $0.64 in an hour and $0.98 in a day, and
+the whole bot $1.09 in a day. Normal use never reaches them, one server cannot
+use up the shared budget alone, and a run of $0.12 replies stops after about
+eight. Only superadmins edit budgets because they pay the bill. See
+[AI budgets](config-system.md#ai-budgets).

@@ -82,7 +82,7 @@ A signed-URL 403/404 refreshes the source message once, then retries.
 ## Usage and cost logs
 
 Each model request logs an `llm_usage` line with prompt, cached prompt,
-completion and reasoning tokens and an estimated cost. Completion tokens
+completion and reasoning tokens, `cost_usd` and `cost_source`. Completion tokens
 include reasoning tokens, which are billed as output. xAI leaves them out of its
 own `completion_tokens` count, so the bot uses `total_tokens` minus prompt
 tokens when that is larger. The separate reasoning count is a part of
@@ -91,11 +91,24 @@ completion tokens, not an addition.
 Each chat turn also appends one row to `logs/agent_tools/YYYY-MM-DD.jsonl`
 (`core/tool_telemetry.py`): the ordered tool calls with status and timing,
 plus `requests`, `prompt_tokens`, `cached_prompt_tokens`,
-`completion_tokens`, `reasoning_tokens` and `est_cost_usd`. Rows never hold
+`completion_tokens`, `reasoning_tokens`, `cost_usd` and `cost_source` (the least
+certain one in the turn). Rows never hold
 arguments or results. `venv/bin/python scripts/tool_usage.py [--days N]
 [--guild ID] [--model NAME]` summarizes them, with a per-model table.
 
-Cost uses the model's `cost_per_mtok_input` and `cost_per_mtok_output` from
-`ai_providers` (cached input priced by `cache_input_ratio`) when both are set;
-otherwise the built-in table in `core/llm/usage.py`. An unknown model's cost
-is `null`, not zero.
+`cost_source` says where a cost came from:
+
+- `reported`: the provider's own price. xAI returns `usage.cost_in_usd_ticks`
+  (10^10 per dollar). OpenRouter returns `usage.cost`; with your own upstream
+  key, the upstream charge is added.
+- `estimated`: tokens times price, for providers that return only tokens, such
+  as OpenAI and Anthropic. Uses the model's `cost_per_mtok_input` and
+  `cost_per_mtok_output` (cached input priced by `cache_input_ratio`) when both
+  are set, otherwise the built-in table in `core/llm/usage.py`.
+- `assumed`: no price is known. Tokens are charged at the highest price in that
+  table. A request with no token counts, or one that timed out or was cancelled
+  and may still be billed, counts as $0.05.
+
+A failed turn keeps the cost of the requests that completed. A request the
+provider refused with an HTTP error, or that never connected, costs nothing.
+These costs feed the [AI budgets](config-system.md#ai-budgets).

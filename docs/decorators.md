@@ -156,7 +156,7 @@ shared service; do not stack `@op` onto a command or interaction handler.
 | `@commands.has_permissions(administrator=True)` | The shared `is_admin` predicate | Discord Administrator alone is not the complete bot-admin model. [Permission management](cog-development.md#permission-management). |
 | `@app_commands.default_permissions(...)` | `@panel_slash_pin()` for gated panels | The underlying library decorator is available and appears in older doc examples; the wrapper keeps picker permissions consistent. It still needs an authorization check. [Permission recipe](cog-development.md#permission-management). |
 | `@some_command.error` | Validate expected input in the body; let central handlers report unexpected errors | Local command error handlers can coexist with global dispatch and create confusing behavior. This restriction does not prohibit `@bot.tree.error` or `@loop.error`. [Error-handler guidance](error-handling.md#dont-use-local-error-handlers). |
-| `@commands.cooldown(...)` for GPT rate limiting | The existing nested-window ladder in `gpt.py` | The old cooldown decorator was removed; do not add a second limiter. [Rate-limit decision](decision-records.md), [GPT source](../cogs/gpt.py). |
+| `@commands.cooldown(...)` for GPT rate limiting | The dollar budgets in `core/ai_budget.py` | Limits follow what replies cost, not how many there are; do not add a second limiter. [AI budgets](config-system.md#ai-budgets). |
 
 `register_error_whitelist_hook(...)`, `cog_load`, `cog_unload`,
 `interaction_check`, and `InvokerOnlyView` are also useful extension points, but

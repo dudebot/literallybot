@@ -160,7 +160,13 @@ that list after you press the button. `--dry` gives the list without a button:
 ## AI chat
 
 Mention the bot, reply to it, or use `!gpt`. Chat works in servers only, has a
-per-server off switch, and is rate limited per model price tier.
+per-server off switch, and stops when a server has used its AI budget.
+
+**Budgets.** Each server may spend $1 an hour and $3 a day on AI, and all servers
+together $5 a day. The bot uses the price the provider reports and estimates it
+only when there is none. Bot admins see the spend in `/aisettings`; a superadmin
+changes the limits there, for everyone or for one server. Details:
+[AI budgets](docs/config-system.md#ai-budgets).
 
 **Providers and keys.** `/aisettings` → Models & Providers. Keys are stored in
 `configs/global.json` or read from environment variables named
@@ -224,11 +230,11 @@ asks you to confirm first. Details: [architecture](docs/architecture.md),
 **Measuring it.** Every AI turn appends one line to
 `logs/agent_tools/YYYY-MM-DD.jsonl`: which tools were called in what order,
 whether they worked, how many model round trips the turn took, tokens and
-estimated cost. Never arguments or results.
+cost. Never arguments or results.
 `venv/bin/python scripts/tool_usage.py --days 7` summarizes it per model and
 per tool, so you can tell whether a prompt or tool change made turns cheaper.
-For cost on a model the built-in price table does not know, set
-`cost_per_mtok_input` and `cost_per_mtok_output` on the model.
+If a provider reports no cost and the built-in price table does not know the
+model, set its prices under Models & Providers → Edit model.
 
 ## MCP server
 

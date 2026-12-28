@@ -11,6 +11,7 @@ from pydantic_ai import Tool
 from core.ops import Op, OpScope, chat_host_path_error, registry
 from core.agent_gate import self_call_allowed, resolve_agent_tools, guild_call_denied
 from core.llm import AgentRunLimitExceeded
+from core.llm.usage import weakest_source
 from core.tool_telemetry import record_run
 
 AGENT_TOOL_BUDGET = 8
@@ -188,21 +189,15 @@ async def _run_agent_turn(llm, provider_config, api_messages, ctx, tool_names,
     started = time.monotonic()
     outcome = "error"
     usage = {"requests": 0, "prompt_tokens": 0, "cached_prompt_tokens": 0,
-             "completion_tokens": 0, "reasoning_tokens": 0, "est_cost_usd": 0.0}
-
-    def count_usage(response):
-        log_usage(response)
-        add_usage(response.usage)
+             "completion_tokens": 0, "reasoning_tokens": 0, "cost_usd": 0.0}
+    sources = []
 
     def add_usage(record):
-        if record is None:
-            return
         for key in ("requests", "prompt_tokens", "cached_prompt_tokens",
                     "completion_tokens", "reasoning_tokens"):
             usage[key] += getattr(record, key)
-        cost = record.estimated_cost_usd
-        usage["est_cost_usd"] = (None if cost is None or usage["est_cost_usd"] is None
-                                 else round(usage["est_cost_usd"] + cost, 6))
+        usage["cost_usd"] = round(usage["cost_usd"] + record.cost_usd, 8)
+        sources.append(record.cost_source)
     try:
         try:
             response = await llm.run_agent(
@@ -213,12 +208,11 @@ async def _run_agent_turn(llm, provider_config, api_messages, ctx, tool_names,
                 metadata=metadata, **retry_options,
                 user_prompt=closing_request,
                 max_tool_calls=tool_budget,
+                on_usage=add_usage,
             )
-            count_usage(response)
+            log_usage(response)
         except AgentRunLimitExceeded as error:
             logger.warning("agentic run hit hard request cap")
-            for record in error.usage:
-                add_usage(record)
             quiet = False
             fallback = await llm.run_agent(provider_config, api_messages + [
                 {"role": "user", "content": closing_request},
@@ -232,8 +226,9 @@ async def _run_agent_turn(llm, provider_config, api_messages, ctx, tool_names,
                     "finished. Answer in plain text with your best effort "
                     "from what you know, and say briefly what you could not "
                     "verify.")},
-            ], tools=[], metadata=metadata, **retry_options, output_type=output_type)
-            count_usage(fallback)
+            ], tools=[], metadata=metadata, **retry_options, output_type=output_type,
+                on_usage=add_usage)
+            log_usage(fallback)
             outcome = "hard_cap"
             return None if quiet else fallback.text
 
@@ -258,6 +253,7 @@ async def _run_agent_turn(llm, provider_config, api_messages, ctx, tool_names,
             "budget": tool_budget,
             "calls": trace,
             **usage,
+            "cost_source": weakest_source(sources),
             "outcome": outcome,
             "ms": round((time.monotonic() - started) * 1000),
         }, logger)
@@ -268,7 +264,7 @@ def log_agentic_usage(logger, response):
         logger.info(
             f"agentic usage: provider={response.usage.provider} model={response.usage.model} "
             f"prompt={response.usage.prompt_tokens} completion={response.usage.completion_tokens} "
-            f"total={response.usage.total_tokens} est_cost_usd={response.usage.estimated_cost_usd} "
+            f"total={response.usage.total_tokens} cost_usd={response.usage.cost_usd:.6f} cost_source={response.usage.cost_source} "
             f"tool_calls={response.usage.tool_calls}"
         )
 

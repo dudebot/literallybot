@@ -8,10 +8,11 @@ from urllib.parse import urlparse
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+import httpx
 import openai
 
 from pydantic_ai import Agent, capture_run_messages
-from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded
+from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded, UserError
 from pydantic_ai.direct import model_request
 from pydantic_ai.messages import (
     ModelMessage,
@@ -38,7 +39,9 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import Tool, ToolDefinition
 from pydantic_ai.usage import RequestUsage, UsageLimits
 
-from .usage import UsageRecord, estimate_cost
+from .usage import UsageRecord, is_free, set_cost, valid_usd, weakest_source
+
+REPORTED_USD = "reported_usd"
 
 class _OpenAIChatModel(OpenAIChatModel):
     def _map_usage(self, response):
@@ -48,18 +51,35 @@ class _OpenAIChatModel(OpenAIChatModel):
         prompt = raw.prompt_tokens_details
         completion = raw.completion_tokens_details
         prompt_tokens = raw.prompt_tokens or 0
+        details = completion.model_dump(exclude_none=True) if completion else {}
+        reported = self._reported_usd(raw)
+        if reported is not None:
+            details[REPORTED_USD] = reported
         return RequestUsage(
             input_tokens=prompt_tokens,
             output_tokens=max(raw.completion_tokens or 0, (raw.total_tokens or 0) - prompt_tokens),
             cache_read_tokens=getattr(prompt, "cached_tokens", 0) or 0,
             input_audio_tokens=getattr(prompt, "audio_tokens", 0) or 0,
             output_audio_tokens=getattr(completion, "audio_tokens", 0) or 0,
-            details=completion.model_dump(exclude_none=True) if completion else {},
+            details=details,
         )
+
+    @staticmethod
+    def _reported_usd(raw):
+        ticks = valid_usd(getattr(raw, "cost_in_usd_ticks", None))
+        return None if ticks is None else ticks / 10 ** 10
 
 
 class _OpenRouterModel(OpenRouterModel):
     _map_usage = _OpenAIChatModel._map_usage
+
+    @staticmethod
+    def _reported_usd(raw):
+        cost = valid_usd(raw.cost)
+        if cost is None or not raw.is_byok:
+            return cost
+        upstream = valid_usd(raw.cost_details.upstream_inference_cost) if raw.cost_details else None
+        return None if upstream is None else cost + upstream
 
 
 PROVIDER_ALIASES: Dict[str, str] = {
@@ -79,8 +99,8 @@ DEFAULT_PROVIDERS: Dict[str, Any] = {
         "base_url": "https://api.x.ai/v1",
         "default_model": "grok-4-fast",
         "models": {
-            "grok-4-fast": {"cost_per_mtok_output": 0.5},
-            "grok-4.3": {"cost_per_mtok_output": 2.5},
+            "grok-4-fast": {},
+            "grok-4.3": {},
         },
     },
     "openai": {
@@ -88,8 +108,8 @@ DEFAULT_PROVIDERS: Dict[str, Any] = {
         "base_url": None,
         "default_model": "gpt-5.4-mini",
         "models": {
-            "gpt-5.4-mini": {"cost_per_mtok_output": 4.5},
-            "gpt-5.4": {"cost_per_mtok_output": 15.0},
+            "gpt-5.4-mini": {},
+            "gpt-5.4": {},
         },
     },
     "anthropic": {
@@ -97,8 +117,8 @@ DEFAULT_PROVIDERS: Dict[str, Any] = {
         "api_type": "anthropic",
         "default_model": "claude-haiku-4-5",
         "models": {
-            "claude-haiku-4-5": {"cost_per_mtok_output": 5.0},
-            "claude-sonnet-5": {"cost_per_mtok_output": 15.0},
+            "claude-haiku-4-5": {},
+            "claude-sonnet-5": {},
         },
     },
     "openrouter": {
@@ -107,16 +127,16 @@ DEFAULT_PROVIDERS: Dict[str, Any] = {
         "default_model": "nvidia/nemotron-3-ultra-550b-a55b:free",
         "models": {
             "nvidia/nemotron-3-ultra-550b-a55b:free": {
-                "vision": False, "max_completion_tokens": 8000, "cost_per_mtok_output": 0.0},
-            "google/gemma-4-31b-it:free": {"cost_per_mtok_output": 0.0},
+                "vision": False, "max_completion_tokens": 8000},
+            "google/gemma-4-31b-it:free": {},
             "minimax/minimax-m3.1-flash:free": {
-                "max_completion_tokens": 8000, "cost_per_mtok_output": 0.0},
+                "max_completion_tokens": 8000},
             "nvidia/nemotron-3.5-super-vl:free": {
-                "max_completion_tokens": 8000, "cost_per_mtok_output": 0.0},
+                "max_completion_tokens": 8000},
             "dots-studio/dots-3-note-preview:free": {
-                "max_completion_tokens": 8000, "cost_per_mtok_output": 0.0},
+                "max_completion_tokens": 8000},
             "poolside/laguna-s-2.1:free": {
-                "vision": False, "max_completion_tokens": 8000, "cost_per_mtok_output": 0.0},
+                "vision": False, "max_completion_tokens": 8000},
         },
     },
     "ollama": {
@@ -125,8 +145,7 @@ DEFAULT_PROVIDERS: Dict[str, Any] = {
         "requires_api_key": False,
         "default_model": "qwen3.5:4b",
         "models": {
-            "qwen3.5:4b": {"reasoning_effort": "none", "vision": True,
-                           "cost_per_mtok_output": 0.0},
+            "qwen3.5:4b": {"reasoning_effort": "none", "vision": True},
         },
     },
 }
@@ -157,15 +176,15 @@ class LLMResponse:
 
 
 class AgentRunLimitExceeded(UsageLimitExceeded):
-    def __init__(self, completed_results, usage=()):
+    def __init__(self, completed_results):
         super().__init__("Agent run exceeded its usage limit.")
         self.completed_results = completed_results
-        self.usage = list(usage)
 
 
 class LLMClient:
-    def __init__(self, config, logger=None):
+    def __init__(self, config, logger=None, on_usage=None):
         self.config = config
+        self.on_usage = on_usage
         self.logger = logger or _NullLogger()
 
     def get_all_providers(self) -> Dict[str, Any]:
@@ -340,7 +359,10 @@ class LLMClient:
 
         try:
             response = await asyncio.wait_for(request(), REASONING_CHECK_TIMEOUT)
-        except asyncio.TimeoutError:
+        except BaseException as error:
+            self._log_unanswered(provider, model, error, None)
+            if not isinstance(error, asyncio.TimeoutError):
+                raise
             raise TimeoutError(f"No answer within {REASONING_CHECK_TIMEOUT} seconds.") from None
         usage = _usage_from_pai(response.usage, provider=provider, model=model,
                                 model_info=_model_info(provider_info, model))
@@ -392,6 +414,7 @@ class LLMClient:
         *,
         output_type: OutputSpec[str] = str,
         max_retries: Optional[int] = None,
+        on_usage=None,
     ) -> LLMResponse:
         provider = provider_config.provider
         model = provider_config.model
@@ -410,7 +433,20 @@ class LLMClient:
 
         agent = Agent(model=pai_model, tools=tools, model_settings=settings,
                       output_type=output_type)
-        costs = []
+        records = []
+
+        def settle(error=None):
+            for message in transcript:
+                if isinstance(message, PaiModelResponse) and message.run_id is not None:
+                    records.append(self._log_usage(
+                        _usage_from_pai(message.usage, provider=provider, model=model,
+                                        model_info=_model_info(provider_info, model)), metadata))
+            if error is not None and transcript and isinstance(transcript[-1], PaiModelRequest):
+                records.append(self._log_unanswered(provider, model, error, metadata))
+            for record in filter(None, records):
+                if on_usage:
+                    on_usage(record)
+
         with capture_run_messages() as transcript:
             try:
                 async with pai_model:
@@ -420,37 +456,38 @@ class LLMClient:
                         usage_limits=UsageLimits(request_limit=max_tool_calls + 2),
                     )
             except UsageLimitExceeded:
+                settle()
                 completed = [
                     {"tool": part.tool_name, "result": part.model_response_str()}
                     for message in transcript if isinstance(message, PaiModelRequest)
                     for part in message.parts if isinstance(part, ToolReturnPart)
                 ]
-                raise AgentRunLimitExceeded(completed, [
-                    _usage_from_pai(message.usage, provider=provider, model=model,
-                                    model_info=_model_info(provider_info, model))
-                    for message in transcript
-                    if isinstance(message, PaiModelResponse) and message.run_id is not None
-                ]) from None
-            finally:
-                for message in transcript:
-                    if isinstance(message, PaiModelResponse) and message.run_id is not None:
-                        request_usage = _usage_from_pai(message.usage, provider=provider, model=model,
-                                                        model_info=_model_info(provider_info, model))
-                        self._log_usage(request_usage, metadata)
-                        if request_usage:
-                            costs.append(request_usage.estimated_cost_usd)
+                raise AgentRunLimitExceeded(completed) from None
+            except BaseException as error:
+                settle(error)
+                raise
+            settle()
 
         usage = _usage_from_pai(result.usage, provider=provider, model=model,
                                 model_info=_model_info(provider_info, model))
-        if usage and costs:
-            usage.estimated_cost_usd = (round(sum(costs), 6)
-                                        if all(c is not None for c in costs) else None)
+        if usage and records:
+            usage.cost_usd = sum(record.cost_usd for record in records)
+            usage.cost_source = weakest_source(record.cost_source for record in records)
         text = (result.output or "").strip()
         return LLMResponse(text=text, provider=provider, model=model, usage=usage, raw=result)
 
+    def _log_unanswered(self, provider, model, error, metadata):
+        info = _model_info(self.get_all_providers().get(provider, {}), model)
+        if _was_not_billed(error) or is_free(provider, model, info):
+            return None
+        return self._log_usage(UsageRecord(provider=provider, model=model, prompt_tokens=0,
+                                           completion_tokens=0, total_tokens=0), metadata)
+
     def _log_usage(self, usage, metadata):
         if usage is None:
-            return
+            return None
+        if self.on_usage:
+            self.on_usage(usage, metadata)
         self.logger.info("llm_usage %s", json.dumps({
             "provider": usage.provider, "model": usage.model,
             "guild": (metadata or {}).get("guild"),
@@ -461,8 +498,10 @@ class LLMClient:
             "cached_prompt_tokens": usage.cached_prompt_tokens,
             "completion_tokens": usage.completion_tokens,
             "reasoning_tokens": usage.reasoning_tokens,
-            "estimated_cost_usd": usage.estimated_cost_usd,
+            "cost_usd": usage.cost_usd,
+            "cost_source": usage.cost_source,
         }, separators=(",", ":")))
+        return usage
 
     async def discover_models(self, provider: str, api_key: str, provider_info: Dict) -> List[str]:
         discovered = []
@@ -495,12 +534,7 @@ class LLMClient:
 
                 discovered.append(model_id)
                 models_dict = provider_info.setdefault("models", {})
-                if provider == "openrouter":
-                    entry = models_dict.setdefault(model_id, {})
-                    if isinstance(entry, dict):
-                        entry.setdefault("cost_per_mtok_output", 0.0)
-                elif model_id not in models_dict:
-                    models_dict[model_id] = {}
+                models_dict.setdefault(model_id, {})
 
         if discovered:
             all_providers = self.get_all_providers()
@@ -519,6 +553,16 @@ class _NullLogger:
 
 def _model_info(provider_info: Dict[str, Any], model: str) -> Dict[str, Any]:
     return (provider_info.get("models") or {}).get(model) or {}
+
+
+def _was_not_billed(error: Optional[BaseException]) -> bool:
+    if isinstance(error, (ModelHTTPError, UserError)):
+        return True
+    while error is not None:
+        if isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout)):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
 
 
 def _image_part(image):
@@ -573,5 +617,5 @@ def _usage_from_pai(usage: Optional[RequestUsage], provider: str, model: str,
         reasoning_tokens=(getattr(usage, "details", {}) or {}).get("reasoning_tokens", 0),
         requests=getattr(usage, "requests", 1) or 1,
     )
-    record.estimated_cost_usd = estimate_cost(record, model_info)
+    set_cost(record, model_info, valid_usd((usage.details or {}).get(REPORTED_USD)))
     return record

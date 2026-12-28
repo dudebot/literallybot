@@ -155,11 +155,10 @@ illustration; they are not real.)
 |-----|-------|-----------|-------|
 | `discord_token` | `str` | `core.bootstrap` first-run prompt only (no command surface; never a panel field) | The bot's own Discord token. Resolution order is **`DISCORD_TOKEN` env var → this key → interactive prompt → exit with instructions**; the env var is **NEVER persisted here** (a panel-supplied secret belongs only where the operator set it). Written only *after* discord.py confirms the login, so a typo'd token never lands on disk. Plaintext, protected by the store's 0600/0700 modes — see the hardening note below |
 | `superadmins` | `list[int]` user ids | `!addsuperadmin` / `!removesuperadmin`, plus the first-run bootstrap in `core.bootstrap` (any key also editable via the `!config` panel, superadmin) | Read through `core.permissions.get_superadmins`, which normalizes a bare int to a list and re-persists — the one "read that writes". On a first successful login with this list **empty or absent**, the Discord application owner (the team owner for team-owned apps) is added automatically and logged, retiring `!claimsuper` for new installs. Empty-list gate ONLY: an existing deployment is never touched |
-| `ai_providers` | `{provider_id: {name, base_url, default_model, api_type?, requires_api_key?, models: {model_id: {cost_per_mtok_input?, cost_per_mtok_output?, max_completion_tokens?, reasoning_effort?, vision?, cache_input_ratio?, cache_ttl_seconds?}}}}` | `!aisettings` → Models & Providers (superadmin) | Absent ⇒ readers substitute the built-in `DEFAULT_PROVIDERS` seed. `api_type`: `"openai"` (default, OpenAI-compatible) or `"anthropic"`. `vision: false` marks a text-only model. `cost_per_mtok_output` sets the cooldown tier; with `cost_per_mtok_input` also set, both prices (and `cache_input_ratio`) drive cost estimates instead of the built-in table. See [model cache policy](#model-cache-policy) |
+| `ai_providers` | `{provider_id: {name, base_url, default_model, api_type?, requires_api_key?, models: {model_id: {cost_per_mtok_input?, cost_per_mtok_output?, max_completion_tokens?, reasoning_effort?, vision?, cache_input_ratio?, cache_ttl_seconds?}}}}` | `!aisettings` → Models & Providers (superadmin) | Absent ⇒ readers substitute the built-in `DEFAULT_PROVIDERS` seed. `api_type`: `"openai"` (default, OpenAI-compatible) or `"anthropic"`. `vision: false` marks a text-only model. `cost_per_mtok_input` and `cost_per_mtok_output`, set together, replace the built-in price table (with `cache_input_ratio` for cached input) when the provider reports no cost. See [model cache policy](#model-cache-policy) |
 | `<PROVIDER>_API_KEY` | `str` (e.g. `XAI_API_KEY`) | `!aisettings` → Models & Providers key modal | Env var of the same name is the fallback; removed with its provider. Keys are entered ONLY via the panel modal (no slash parameter) |
 | `DANBOORU_API_KEY`, `DANBOORU_LOGIN` | `str` | *no command surface* | Hand-edit or env only |
-| `cooldown_tier_bases` | `{tier: seconds}` | *no command surface* — hand-edit | Absent/malformed ⇒ per-tier defaults from `COOLDOWN_TIERS`; the model modal's tier dropdown covers the common case |
-| `cooldown_windows` | `list[[count, period_mult]]` | *no command surface* — hand-edit | Absent/malformed ⇒ `DEFAULT_COOLDOWN_WINDOWS`; validated on both write and read |
+| `ai_budget` | `{server_hour?, server_day?, bot_day?}` dollars, default 1 / 3 / 5 | `/aisettings` → Models & Providers → AI budget (superadmin) | Rolling spend limits for each server and for all servers together. See [AI budgets](#ai-budgets) |
 | `agent_ops_whitelist` | `{op_name: bool}` | `!aisettings` → 🛠 Agent Ops (superadmin) | The GLOBAL ceiling for the in-chat AGENT tier (`core/agent_gate`). Only ops set `true` here can EVER reach the agent — in any guild or DM — and only whitelisted GUILD/SELF ops render on a server's ⚙ tab. Absent/empty ⇒ nothing enabled (fail closed, the owner opts ops in). A whitelisted name whose op is currently unregistered (cog unloaded) is KEPT and just dropped from the effective set (same live-registry doctrine as `mcp_tools_enabled`). Governs the agent path ONLY; MCP uses its authenticated operator surface; direct registry callers authorize their own entrypoints |
 | `ai_self_tools_enabled` | `bool` | *no command surface* — hand-edit | Master switch for SELF tools (`core.agent_gate.self_tools_enabled`). Absent ⇒ true. Each SELF tool still needs its whitelist entry and guild gate. See [SELF tool policy](#self-tool-policy-contracts) |
 | `mcp_tools_enabled` | `list[str]` op names | `!aisettings` → MCP (superadmin) | Read at MCP server build ⇒ restart-bound; absent ⇒ all exposed ops |
@@ -179,6 +178,7 @@ illustration; they are not real.)
 | `admins` | `list[int]` user ids | `!addadmin` / `!removeadmin` / `!claimadmin` | Read via `core.permissions.is_admin` |
 | `current_ai_provider` | `str` provider id | `!aisettings` → Server config | Absent ⇒ `DEFAULT_PROVIDER` — deleting a provider must account for guilds relying on that implicit default (`_do_removeprovider` does) |
 | `current_ai_model` | `str` or absent | `!aisettings` → Server config | Absent ⇒ provider's `default_model` |
+| `ai_budget` | `{server_hour?, server_day?}` dollars | `/aisettings` → Server config → AI budget (**superadmin**) | Replaces the global per-server budget for this server. See [AI budgets](#ai-budgets) |
 | `ai_history_min_messages` | `int`, default 15 | `/aisettings` → Server config → History Min / Max | Fresh/sliding context size; 1–1000 messages |
 | `ai_history_max_messages` | `int`, default 30 | `/aisettings` → Server config → History Min / Max | Cache-reuse ceiling, at least the minimum and at most 1000. Equal bounds give fixed history; referenced messages may add more. The previous window's first message is kept while the last successful send is within `cache_ttl_seconds` and the window still fits in this maximum. See [AI history caching](ai-caching.md) |
 | `ai_tool_budget` | `int`, default 8 | `/aisettings` → Server config (4/8/12/16) | Action tool calls per chat turn, clamped to 1–16 on read. See [guild tool effort](#guild-tool-effort) |
@@ -373,6 +373,35 @@ superadmins under `/aisettings` → Models & Providers → **Input cache**:
   price table in `core/llm/usage.py` applies. It has no effect on history.
 
 xAI requests carry a stable `x-grok-conv-id` per guild/channel/model.
+
+### AI budgets
+
+`ai_budget` limits what AI replies may cost, in dollars over rolling windows:
+
+- Global scope: `{server_hour?, server_day?, bot_day?}`, the budget each server
+  gets for the last hour and the last 24 hours, and one for all servers
+  together. Defaults: 1, 3 and 5. Edited under `/aisettings` → Models &
+  Providers → **AI budget**.
+- Guild scope: `{server_hour?, server_day?}` replaces those two for one server.
+  Edited under Server config → **AI budget**.
+
+Only superadmins edit either; bot admins see their server's spend and limits. A
+missing or invalid value uses the default, and 0 allows no paid replies.
+
+A reply starts only while spend is below every limit, so the last one can go
+over by its own cost. While it runs it holds $0.05 of the budget, which limits
+how many replies can start at once before their costs are known. Each person
+gets one reply at a time per server. Superadmins are never refused, but their
+spend counts. Free models (OpenRouter `:free`, Ollama, or both prices set to 0)
+skip the budget and keep the one-at-a-time rule.
+
+Spend is stored in `logs/ai_spend/YYYY-MM-DD.jsonl` (`core/ai_budget.py`), one
+row per request, and the last 24 hours are read back at startup. Deleting those
+files resets the budgets. A hold left by a crash counts as spent. Requests a
+superadmin's settings check makes count only toward the shared budget.
+
+How a request is priced is described in
+[AI history caching](ai-caching.md#usage-and-cost-logs).
 
 ### Reasoning level
 
