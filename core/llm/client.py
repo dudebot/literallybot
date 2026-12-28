@@ -364,8 +364,7 @@ class LLMClient:
             if not isinstance(error, asyncio.TimeoutError):
                 raise
             raise TimeoutError(f"No answer within {REASONING_CHECK_TIMEOUT} seconds.") from None
-        usage = _usage_from_pai(response.usage, provider=provider, model=model,
-                                model_info=_model_info(provider_info, model))
+        usage = _usage_from_pai(response.usage, provider=provider, model=model, provider_info=provider_info)
         self._log_usage(usage, None)
         if level == "none" and usage.reasoning_tokens:
             raise ValueError("The provider accepted 'none' but the model still used reasoning tokens.")
@@ -397,8 +396,7 @@ class LLMClient:
         text = "".join(
             part.content for part in response.parts if isinstance(part, TextPart)
         ).strip()
-        usage = _usage_from_pai(response.usage, provider=provider, model=model,
-                                model_info=_model_info(provider_info, model))
+        usage = _usage_from_pai(response.usage, provider=provider, model=model, provider_info=provider_info)
 
         self._log_usage(usage, metadata)
         return LLMResponse(text=text, provider=provider, model=model, usage=usage, raw=response)
@@ -439,8 +437,7 @@ class LLMClient:
             for message in transcript:
                 if isinstance(message, PaiModelResponse) and message.run_id is not None:
                     records.append(self._log_usage(
-                        _usage_from_pai(message.usage, provider=provider, model=model,
-                                        model_info=_model_info(provider_info, model)), metadata))
+                        _usage_from_pai(message.usage, provider=provider, model=model, provider_info=provider_info), metadata))
             if error is not None and transcript and isinstance(transcript[-1], PaiModelRequest):
                 records.append(self._log_unanswered(provider, model, error, metadata))
             for record in filter(None, records):
@@ -468,8 +465,7 @@ class LLMClient:
                 raise
             settle()
 
-        usage = _usage_from_pai(result.usage, provider=provider, model=model,
-                                model_info=_model_info(provider_info, model))
+        usage = _usage_from_pai(result.usage, provider=provider, model=model, provider_info=provider_info)
         if usage and records:
             usage.cost_usd = sum(record.cost_usd for record in records)
             usage.cost_source = weakest_source(record.cost_source for record in records)
@@ -477,8 +473,7 @@ class LLMClient:
         return LLMResponse(text=text, provider=provider, model=model, usage=usage, raw=result)
 
     def _log_unanswered(self, provider, model, error, metadata):
-        info = _model_info(self.get_all_providers().get(provider, {}), model)
-        if _was_not_billed(error) or is_free(provider, model, info):
+        if _was_not_billed(error) or is_free(provider, model, self.get_all_providers().get(provider, {})):
             return None
         return self._log_usage(UsageRecord(provider=provider, model=model, prompt_tokens=0,
                                            completion_tokens=0, total_tokens=0), metadata)
@@ -551,10 +546,6 @@ class _NullLogger:
     def error(self, *a, **k): pass
 
 
-def _model_info(provider_info: Dict[str, Any], model: str) -> Dict[str, Any]:
-    return (provider_info.get("models") or {}).get(model) or {}
-
-
 def _was_not_billed(error: Optional[BaseException]) -> bool:
     if isinstance(error, (ModelHTTPError, UserError)):
         return True
@@ -601,7 +592,7 @@ def _to_pai_messages(messages: List[Dict]) -> List[ModelMessage]:
 
 
 def _usage_from_pai(usage: Optional[RequestUsage], provider: str, model: str,
-                    model_info: Optional[Dict] = None) -> Optional[UsageRecord]:
+                    provider_info: Dict[str, Any]) -> Optional[UsageRecord]:
     if usage is None:
         return None
     prompt_tokens = usage.input_tokens or 0
@@ -617,5 +608,6 @@ def _usage_from_pai(usage: Optional[RequestUsage], provider: str, model: str,
         reasoning_tokens=(getattr(usage, "details", {}) or {}).get("reasoning_tokens", 0),
         requests=getattr(usage, "requests", 1) or 1,
     )
-    set_cost(record, model_info, valid_usd((usage.details or {}).get(REPORTED_USD)))
+    set_cost(record, free=is_free(provider, model, provider_info),
+             reported=valid_usd((usage.details or {}).get(REPORTED_USD)))
     return record

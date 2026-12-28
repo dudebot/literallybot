@@ -109,7 +109,7 @@ either way. Some prefix commands post publicly, so prefer slash panels.
 
 | Command | What it does |
 |---------|--------------|
-| `/aisettings` | AI on/off, model, personality, history size, which actions the AI may take |
+| `/aisettings` | AI on/off, model, name and personality, history size, spend, which actions the AI may take |
 | `/autoresponse` | Trigger → response entries for this server |
 | `/media` | This server's media library: add from a URL (YouTube or direct link, optional trim), delete, list |
 | `/role add`, `/role delete`, `/role sync` | Reaction-role mappings |
@@ -122,7 +122,7 @@ either way. Some prefix commands post publicly, so prefer slash panels.
 
 | Command | What it does |
 |---------|--------------|
-| `/aisettings` (extra tabs) | Providers, models, API keys, the AI action whitelist, the MCP server |
+| `/aisettings` (extra tabs) | Spending limits, providers, models, reasoning level, API keys, the AI action whitelist, the MCP server |
 | `/cogs`, `!disable <cog>`, `!enable <cog>`, `!list_cogs` | Switch features off or on for this deployment (applies on restart) |
 | `/config` | Edit global settings privately. `!config` opens in DMs. |
 | `!restart` (`!kys`, `!shutdown`) | Exit cleanly; your service manager starts it again |
@@ -162,8 +162,9 @@ that list after you press the button. `--dry` gives the list without a button:
 Mention the bot, reply to it, or use `!gpt`. Chat works in servers only, has a
 per-server off switch, and stops when a server has used its AI budget.
 
-**Budgets.** Each server may spend $1 an hour and $3 a day on AI, and all servers
-together $5 a day. The bot uses the price the provider reports and estimates it
+**Budgets.** Each server may spend $1 per 24 hours and $2.50 per 30 days on AI, and
+all servers together $4.50 per 30 days, about $60 a year at worst. Superadmins
+are not limited. The bot uses the price the provider reports and estimates it
 only when there is none. Bot admins see the spend in `/aisettings`; a superadmin
 changes the limits there, for everyone or for one server. Details:
 [AI budgets](docs/config-system.md#ai-budgets).
@@ -233,8 +234,8 @@ whether they worked, how many model round trips the turn took, tokens and
 cost. Never arguments or results.
 `venv/bin/python scripts/tool_usage.py --days 7` summarizes it per model and
 per tool, so you can tell whether a prompt or tool change made turns cheaper.
-If a provider reports no cost and the built-in price table does not know the
-model, set its prices under Models & Providers → Edit model.
+If a provider reports no cost, it is estimated from tokens; a model the built-in
+price table does not know counts at the highest price in it.
 
 ## MCP server
 

@@ -10,10 +10,9 @@ input cache. Bounds count messages, not tokens; defaults are **15** (min) and
 The bot remembers where the last successful request's history started (its
 first message, the *anchor*).
 
-- If the last successful send in this conversation was within
-  `cache_ttl_seconds`, and the anchor is still within the newest **max**
-  messages, the new window starts at the same anchor and runs through the
-  trigger message. The prefix repeats; the window grows.
+- If the last successful send in this conversation was within five
+  minutes, and the anchor is still within the newest **max** messages, the new
+  window starts at the same anchor and runs through the trigger message. The prefix repeats; the window grows.
 - Otherwise (or when that window would be no longer than min) the window is
   the newest **min** messages, and its first message becomes the new anchor.
 
@@ -36,25 +35,13 @@ The system prompt comes first, then history, then the changing request context
 
 ## Operator settings
 
-`/aisettings` → **Server config** has **History Min** and **History Max**
-dropdowns. **Custom min / max…** accepts any bounds from 1 to 1000 messages.
-Raising Min above Max raises Max with it; Max cannot be below Min.
+`/aisettings` → **Server config** → **History** sets both bounds: the first
+number is Min, the second Max. **Other…** accepts any bounds from 1 to 1000
+messages.
 
 - **Min** is the normal context size. To always send more context, raise Min.
 - **Max** caps how far a kept anchor may fall behind. Equal bounds give a
   fixed-size window. Referenced messages can add messages beyond Max.
-
-`/aisettings` → **Models & Providers** → **Input cache** (superadmin) sets two
-per-model values:
-
-- **Assumed cache lifetime in seconds** (`cache_ttl_seconds`, default 300;
-  0 always starts fresh). This is the only setting the window rule reads.
-- **Cached input price** (`cache_input_ratio`, default 10%). Used only for cost
-  estimates, and only when the model also has `cost_per_mtok_input` and
-  `cost_per_mtok_output` set. It does not affect history.
-
-Neither setting changes provider billing or forces cache retention. See the
-[config registry](config-system.md#model-cache-policy).
 
 ## Image inputs
 
@@ -102,9 +89,8 @@ arguments or results. `venv/bin/python scripts/tool_usage.py [--days N]
   (10^10 per dollar). OpenRouter returns `usage.cost`; with your own upstream
   key, the upstream charge is added.
 - `estimated`: tokens times price, for providers that return only tokens, such
-  as OpenAI and Anthropic. Uses the model's `cost_per_mtok_input` and
-  `cost_per_mtok_output` (cached input priced by `cache_input_ratio`) when both
-  are set, otherwise the built-in table in `core/llm/usage.py`.
+  as OpenAI and Anthropic, from the table in `core/llm/usage.py`. Local
+  providers (`requires_api_key: false`) and OpenRouter `:free` models are $0.
 - `assumed`: no price is known. Tokens are charged at the highest price in that
   table. A request with no token counts, or one that timed out or was cancelled
   and may still be billed, counts as $0.05.

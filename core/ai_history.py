@@ -1,11 +1,11 @@
 from collections import OrderedDict
 from dataclasses import dataclass
-import math
 
 
 DEFAULT_HISTORY_MIN = 15
 DEFAULT_HISTORY_MAX = 30
 MAX_HISTORY = 1000
+CACHE_SECONDS = 300
 
 
 def history_bounds(config, ctx):
@@ -19,24 +19,10 @@ def history_bounds(config, ctx):
     return minimum, maximum
 
 
-def cache_policy(model_info):
-    try:
-        ratio = float(model_info.get("cache_input_ratio", 0.10))
-        seconds = float(model_info.get("cache_ttl_seconds", 300))
-        if not math.isfinite(ratio) or not 0 <= ratio <= 1:
-            raise ValueError
-        if not math.isfinite(seconds) or not 0 <= seconds <= 86400:
-            raise ValueError
-        return ratio, seconds
-    except (ValueError, TypeError, OverflowError):
-        return 0.10, 300.0
-
-
 @dataclass
 class HistoryState:
     anchor: int
     sent_at: float
-    expires_at: float
 
 
 class HistoryWindows:
@@ -44,9 +30,9 @@ class HistoryWindows:
         self.states = OrderedDict()
         self.capacity = capacity
 
-    def previous(self, key, now, ttl):
+    def previous(self, key, now):
         state = self.states.get(key)
-        if state and 0 <= now - state.sent_at < ttl:
+        if state and 0 <= now - state.sent_at < CACHE_SECONDS:
             return state
         self.states.pop(key, None)
         return None
@@ -56,10 +42,10 @@ class HistoryWindows:
             return baseline
         return extended
 
-    def commit(self, key, anchor, sent_at, *, ttl=300):
-        for expired in [k for k, state in self.states.items() if state.expires_at <= sent_at]:
+    def commit(self, key, anchor, sent_at):
+        for expired in [k for k, state in self.states.items() if state.sent_at + CACHE_SECONDS <= sent_at]:
             del self.states[expired]
-        self.states[key] = HistoryState(anchor, sent_at, sent_at + ttl)
+        self.states[key] = HistoryState(anchor, sent_at)
         self.states.move_to_end(key)
         while len(self.states) > self.capacity:
             self.states.popitem(last=False)

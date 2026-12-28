@@ -14,8 +14,9 @@ from core.llm.usage import UNKNOWN_REQUEST_USD, valid_usd
 
 SPEND_LOG_DIR = Path('logs/ai_spend')
 LIMITS_KEY = "ai_budget"
-HOUR, DAY = 3600, 86400
-DEFAULT_LIMITS = {"server_hour": 1.0, "server_day": 3.0, "bot_day": 5.0}
+DAY = 86400
+MONTH = 30 * DAY
+DEFAULT_LIMITS = {"server_day": 1.0, "server_month": 2.5, "bot_month": 4.5}
 BUSY_RETRY_SECONDS = 60
 
 
@@ -41,7 +42,7 @@ class SpendLedger:
 
     def _load(self):
         now = self.clock()
-        oldest = self._path(now - DAY).stem
+        oldest = self._path(now - MONTH).stem
         charges, holds, bad = [], {}, 0
         for path in sorted(self.directory.glob('*.jsonl')):
             if path.stem < oldest:
@@ -55,7 +56,8 @@ class SpendLedger:
                         if "release" in row:
                             holds.pop(row["release"], None)
                             continue
-                        entry = (float(row["ts"]), row["guild_id"], valid_usd(row["usd"]))
+                        entry = (float(row["ts"]), row["guild_id"], valid_usd(row["usd"]),
+                                 bool(row.get("exempt")))
                         if entry[2] is None:
                             raise ValueError
                         if "hold" in row:
@@ -82,28 +84,28 @@ class SpendLedger:
             value = valid_usd(stored.get(name))
             limits[name] = default if value is None else value
         own = self.config.get(guild_id, LIMITS_KEY) if guild_id is not None else None
-        for name in ("server_hour", "server_day"):
+        for name in ("server_day", "server_month"):
             value = valid_usd(own.get(name)) if isinstance(own, dict) else None
             if value is not None:
                 limits[name] = value
         return limits
 
-    def _recent(self, seconds, guild_id):
+    def _recent(self, seconds, guild_id, exempt=False):
         now = self.clock()
-        while self._charges and self._charges[0][0] <= now - DAY:
+        while self._charges and self._charges[0][0] <= now - MONTH:
             self._charges.popleft()
-        return [(ts, usd) for ts, guild, usd in self._charges
-                if ts > now - seconds and guild_id in (None, guild)]
+        return [(ts, usd) for ts, guild, usd, free_of_limits in self._charges
+                if ts > now - seconds and guild_id in (None, guild) and free_of_limits == exempt]
 
-    def spent(self, seconds: int, guild_id: Optional[int] = None) -> float:
-        return math.fsum(usd for _ts, usd in self._recent(seconds, guild_id))
+    def spent(self, seconds: int, guild_id: Optional[int] = None, *, exempt: bool = False) -> float:
+        return math.fsum(usd for _ts, usd in self._recent(seconds, guild_id, exempt))
 
-    def charge(self, guild_id: Optional[int], usage) -> None:
+    def charge(self, guild_id: Optional[int], usage, *, exempt: bool = False) -> None:
         now = self.clock()
-        self._charges.append((now, guild_id, usage.cost_usd))
+        self._charges.append((now, guild_id, usage.cost_usd, exempt))
         self._write(now, {"ts": now, "guild_id": guild_id, "usd": usage.cost_usd,
                           "source": usage.cost_source, "provider": usage.provider,
-                          "model": usage.model})
+                          "model": usage.model, "exempt": exempt})
 
     def hold(self, guild_id: int) -> str:
         now, key = self.clock(), uuid.uuid4().hex
@@ -111,7 +113,7 @@ class SpendLedger:
         self._write(now, {"ts": now, "guild_id": guild_id, "usd": UNKNOWN_REQUEST_USD, "hold": key})
         return key
 
-    def release(self, key: str) -> None:
+    def release(self, key: Optional[str]) -> None:
         if self._holds.pop(key, None) is not None:
             self._write(self.clock(), {"release": key})
 
@@ -119,9 +121,9 @@ class SpendLedger:
         limits = self.limits(guild_id)
         now = self.clock()
         refusals = [self._check(scope, seconds, limit, guild, now) for scope, seconds, limit, guild in (
-            ("server", HOUR, limits["server_hour"], guild_id),
             ("server", DAY, limits["server_day"], guild_id),
-            ("bot", DAY, limits["bot_day"], None),
+            ("server", MONTH, limits["server_month"], guild_id),
+            ("bot", MONTH, limits["bot_month"], None),
         )]
         return max(filter(None, refusals), default=None,
                    key=lambda refusal: math.inf if refusal.retry_at is None else refusal.retry_at)

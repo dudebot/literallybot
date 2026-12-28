@@ -576,11 +576,10 @@ that files follow the op's configured access: access says who may run an op,
 not which host files it may read. MCP is not confined.
 
 **History window rule.** The cost model is removed. Keep the previous window's
-first message while the last successful send is within `cache_ttl_seconds`
+first message while the last successful send is within five minutes
 and the anchor is still within the max window; otherwise use a fresh min
 window. With max = 2 × min the cost model chose the extension in nearly every
-case it was offered one. `cache_input_ratio` is now used only for cost
-estimates. Referenced messages sit at their chronological position, and other
+case it was offered one. Referenced messages sit at their chronological position, and other
 bots' messages are user turns.
 
 **Prompt slimming.** The `[TURN GUIDANCE]` text is gone and
@@ -594,13 +593,20 @@ provider returned plain text anyway and runs errored.
 without re-prompting; a closed client cannot be run again.
 
 **AI limits are dollars, not message counts (2026-12-27).** xAI and OpenRouter
-report what each request cost, so the bot adds up real spend per server and
-refuses when a budget is used up. Tokens are priced only for providers that
-report nothing. Budgets are rolling windows, so nobody can spend twice around
-midnight and the retry time is exact. The defaults ($1 an hour and $3 a day per
-server, $5 a day for the bot) come from 209 priced turns between 2026-11-02 and
-2026-12-25: the busiest server spent $0.64 in an hour and $0.98 in a day, and
-the whole bot $1.09 in a day. Normal use never reaches them, one server cannot
-use up the shared budget alone, and a run of $0.12 replies stops after about
-eight. Only superadmins edit budgets because they pay the bill. See
+report what each request cost, so the bot adds up real spend and refuses when a
+limit is reached. Tokens are priced only for providers that report nothing. The
+windows roll, so nobody can spend twice around midnight and the retry time is
+exact. The owner's worst case is about $60 a year. A rolling 30-day limit can be
+used up 13 times in 365 days, so all servers share $4.50 per 30 days, not $5.
+One server gets $2.50 of that and at most $1 a day; the busiest day so far cost
+$0.99. A flat daily share of $60 (16 cents) would refuse an ordinary busy
+evening. Replaying the 245 turns from 2026-11-02 to 2026-12-25 through these
+limits refuses nobody once reasoning is at most a tenth of what it was, which
+the `low` level gives. Superadmins pay the bill, so only they edit limits, and
+their own spend does not count: under a 30-day limit it could otherwise lock a
+server out for weeks.
+
+**Prices and cache settings left the panel (2026-12-27).** Nobody types prices
+now that providers report them, and the cache lifetime and cached price were
+never changed from their defaults. See
 [AI budgets](config-system.md#ai-budgets).

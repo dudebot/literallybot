@@ -6,7 +6,6 @@ import logging
 import asyncio
 from weakref import WeakValueDictionary
 import os
-import math
 import re
 import time
 from collections import OrderedDict
@@ -16,8 +15,9 @@ from core.panels import InvokerOnlyView, panel_slash_pin
 from core.permissions import is_admin, is_superadmin
 from core.messages import recursive_split, sanitize_outbound_text
 from core.llm import LLMClient, PROVIDER_ALIASES, DEFAULT_PROVIDER, REASONING_LEVELS
-from core.llm.usage import configured_prices, is_free, token_prices
-from core.ai_budget import DAY, DEFAULT_LIMITS, HOUR, LIMITS_KEY, SpendLedger
+from core.llm.client import DEFAULT_MAX_TOKENS
+from core.llm.usage import is_free, valid_usd
+from core.ai_budget import DAY, DEFAULT_LIMITS, LIMITS_KEY, MONTH, SpendLedger
 from core.ops import ORIGIN_COG, ORIGIN_CORE, OpContext, OpScope, registry
 from core.agent_gate import agent_universe, resolve_agent_tools, guild_call_denied
 from core.agent_loop import (run_agent_turn, log_agentic_usage,
@@ -33,11 +33,12 @@ from core.agent_gate import (
 )
 from core.mcp_server import ENABLE_CONFIG_KEY, exposed_ops, resolve_mcp_tools
 
-from core.ai_history import HistoryWindows, history_bounds, cache_policy
+from core.ai_history import DEFAULT_HISTORY_MAX, DEFAULT_HISTORY_MIN, HistoryWindows, history_bounds
 from core.ai_images import ImageCache, MAX_IMAGES, message_images
 
 PANEL_TIMEOUT = 180
 TOOL_BUDGET_VALUES = (4, 8, 12, 16)
+HISTORY_PRESETS = ((5, 10), (DEFAULT_HISTORY_MIN, DEFAULT_HISTORY_MAX), (30, 60), (50, 100), (100, 200))
 
 
 _HARNESS_MARKER = re.compile(
@@ -92,11 +93,6 @@ class Gpt(commands.Cog):
         self._image_cache = ImageCache(logger=self.logger)
         self._image_selections = OrderedDict()
         self._reasoning_lock = asyncio.Lock()
-
-    def _current_model_info(self, ctx) -> Dict[str, Any]:
-        pc = self.get_provider_config(ctx)
-        models = pc["provider_info"].get("models", {})
-        return models.get(pc["model"], {}) or {}
 
     def _resolve_bot_tools(self, ctx) -> List[str]:
         return resolve_agent_tools(ctx)
@@ -316,12 +312,10 @@ class Gpt(commands.Cog):
 
     async def _prepare_cached_history(self, ctx, provider_config, tool_names, *, now=None):
         minimum, maximum = history_bounds(self.bot.config, ctx)
-        model_info = provider_config.provider_info.get("models", {}).get(provider_config.model, {}) or {}
-        _, ttl = cache_policy(model_info)
         key = (getattr(ctx.guild, "id", "DM"), ctx.channel.id, provider_config.provider,
                provider_config.model, tuple(tool_names))
         checked_at = time.monotonic() if now is None else now
-        previous = self._history_windows.previous(key, checked_at, ttl)
+        previous = self._history_windows.previous(key, checked_at)
         messages = [msg async for msg in ctx.channel.history(
             limit=maximum if previous else minimum,
             before=discord.Object(id=ctx.message.id + 1))]
@@ -389,7 +383,7 @@ class Gpt(commands.Cog):
 
     async def _answer_within_budget(self, ctx, question: str, exempt: bool):
         pc = self.get_provider_config(ctx)
-        if is_free(pc.provider, pc.model, self._current_model_info(ctx)):
+        if is_free(pc.provider, pc.model, pc.provider_info):
             await self._process_askgpt(ctx, question)
             return
         refusal = None if exempt else self.ledger.refusal(ctx.guild.id)
@@ -398,15 +392,16 @@ class Gpt(commands.Cog):
                              ctx.guild.id, ctx.author.id, refusal.scope, refusal.reason)
             await ctx.send(refusal_text(refusal), delete_after=60)
             return
-        hold = self.ledger.hold(ctx.guild.id)
+        hold = None if exempt else self.ledger.hold(ctx.guild.id)
         try:
             await self._process_askgpt(ctx, question)
         finally:
             self.ledger.release(hold)
 
     def _charge(self, usage, metadata):
-        guild = str((metadata or {}).get("guild"))
-        self.ledger.charge(int(guild) if guild.isdigit() else None, usage)
+        guild, sender = (str((metadata or {}).get(key)) for key in ("guild", "sender"))
+        self.ledger.charge(int(guild) if guild.isdigit() else None, usage,
+                           exempt=not sender.isdigit() or is_superadmin(self.bot.config, int(sender)))
 
     async def _process_askgpt(self, ctx, question: str):
         async with ctx.typing():
@@ -447,9 +442,7 @@ class Gpt(commands.Cog):
                         api_messages, "[SYSTEM] The attached image could not be processed. "
                                       "Say briefly that you could not view it.")
                     response = await run(api_messages)
-                model_info = provider_config.provider_info.get("models", {}).get(provider_config.model, {}) or {}
-                _, ttl = cache_policy(model_info)
-                self._history_windows.commit(history_key, anchor, sent_at, ttl=ttl)
+                self._history_windows.commit(history_key, anchor, sent_at)
                 if response is None:
                     return
                 response = sanitize_outbound_text(response)
@@ -542,7 +535,7 @@ class Gpt(commands.Cog):
             return "✅ No key required (local)"
         return "✅ Key configured" if has_key else "❌ No API key"
 
-    def _do_addmodel(self, ctx, model_name: str, provider: Optional[str], prices: Optional[tuple], max_tokens: Optional[int]) -> str:
+    def _do_addmodel(self, ctx, model_name: str, provider: Optional[str], max_tokens: Optional[int]) -> str:
         config = self.bot.config
 
         if provider is None:
@@ -563,8 +556,6 @@ class Gpt(commands.Cog):
             return f"Model '{model_name}' already exists for {provider}. Remove it first if you want to update it."
 
         model_config = {}
-        if prices is not None:
-            model_config["cost_per_mtok_input"], model_config["cost_per_mtok_output"] = prices
         if max_tokens:
             model_config["max_completion_tokens"] = max_tokens
 
@@ -616,16 +607,8 @@ class Gpt(commands.Cog):
         response_lines.append(f"Removed model '{model_name}' from {provider}")
         return "\n".join(response_lines)
 
-    def _do_setdefaultmodel(self, provider: str, model: str) -> str:
-        all_providers = self.llm.get_all_providers()
-        if model not in all_providers.get(provider, {}).get("models", {}):
-            return "That model no longer exists."
-        all_providers[provider]["default_model"] = model
-        self.llm.set_all_providers(all_providers)
-        return f"Default model for {provider} is now {model}."
-
     def _do_editmodel(self, model_name: str, provider: str,
-                      prices: Optional[tuple], max_tokens: Optional[int]) -> str:
+                      max_tokens: Optional[int], make_default: bool) -> str:
         all_providers = self.llm.get_all_providers()
         if provider not in all_providers:
             return f"Unknown provider '{provider}'"
@@ -634,19 +617,16 @@ class Gpt(commands.Cog):
             return f"Model '{model_name}' not found in {provider}"
 
         mcfg = models_dict[model_name] if isinstance(models_dict[model_name], dict) else {}
-        if prices is None:
-            mcfg.pop("cost_per_mtok_input", None)
-            mcfg.pop("cost_per_mtok_output", None)
-        else:
-            mcfg["cost_per_mtok_input"], mcfg["cost_per_mtok_output"] = prices
         if max_tokens is None:
             mcfg.pop("max_completion_tokens", None)
         else:
             mcfg["max_completion_tokens"] = max_tokens
         models_dict[model_name] = mcfg
+        if make_default:
+            all_providers[provider]["default_model"] = model_name
         self.llm.set_all_providers(all_providers)
 
-        return f"Updated '{model_name}'."
+        return f"Updated '{model_name}'" + (f"; it is now the default for {provider}." if make_default else ".")
 
     async def _do_setreasoning(self, ctx, provider: str, model: str, level: Optional[str]) -> str:
         async with self._reasoning_lock:
@@ -957,10 +937,15 @@ class _CatalogSelect(discord.ui.Select):
         selected = getattr(view, ("mgmt_" if self.manage else "") + kind)
         providers = view.gpt.llm.get_all_providers()
         if kind == "provider":
-            choices = [(pid, info.get("name") or pid) for pid, info in providers.items()]
+            choices = [(pid, info.get("name") or pid, " · ".join([pid, *([
+                view.gpt.provider_key_status(pid, info),
+                f"{len(info.get('models', {}))} models"] if self.manage else [])]))
+                for pid, info in providers.items()]
         else:
-            pid = view.mgmt_provider if self.manage else view.provider
-            choices = [(m, m) for m in providers.get(pid, {}).get("models", {})]
+            info = providers.get(view.mgmt_provider if self.manage else view.provider, {})
+            choices = [(m, m, " · ".join([*(["Default"] if m == info.get("default_model") else []),
+                                          f"Reasoning: {(entry or {}).get('reasoning_effort') or 'provider default'}"]))
+                       for m, entry in info.get("models", {}).items()]
         self.ids = [item[0] for item in choices]
         size = SELECT_MAX_OPTIONS if len(choices) <= SELECT_MAX_OPTIONS else SELECT_MAX_OPTIONS - 1
         start = view.catalog_offsets.get(self.key, 0)
@@ -969,9 +954,9 @@ class _CatalogSelect(discord.ui.Select):
         label = kind.title() + (" to manage" if self.manage else " for this server")
         options = [
             discord.SelectOption(label=name[:100], value=str(index),
-                                 description=key[:100] if key != name else None,
+                                 description=description[:100],
                                  default=key == selected)
-            for index, (key, name) in enumerate(choices[start:start + size], start)
+            for index, (key, name, description) in enumerate(choices[start:start + size], start)
         ]
         if len(choices) > size:
             self.next_offset = start + size if start + size < len(choices) else 0
@@ -979,8 +964,7 @@ class _CatalogSelect(discord.ui.Select):
                 label=f"More {kind}s…" if self.next_offset else "First page", value="next"))
         if not options:
             options.append(discord.SelectOption(label=f"No {kind}s", value="none"))
-        super().__init__(placeholder=label, options=options, disabled=not choices,
-                         min_values=0 if self.manage and kind == "model" else 1)
+        super().__init__(placeholder=label, options=options, disabled=not choices)
 
     async def callback(self, interaction):
         check = is_superadmin if self.manage else is_admin
@@ -991,7 +975,7 @@ class _CatalogSelect(discord.ui.Select):
         if self.values == ["next"]:
             panel.catalog_offsets[self.key] = self.next_offset
         else:
-            value = self.ids[int(self.values[0])] if self.values else None
+            value = self.ids[int(self.values[0])]
             if self.kind == "provider":
                 panel.catalog_offsets.pop((self.key[0], "model"), None)
                 if self.manage:
@@ -1048,104 +1032,96 @@ class _ModelModal(discord.ui.Modal):
             mcfg = providers.get(view.mgmt_provider, {}).get("models", {}).get(view.mgmt_model, {})
             if not isinstance(mcfg, dict):
                 mcfg = {}
-            prices = configured_prices(mcfg)
             tokens_default = mcfg.get("max_completion_tokens")
         else:
             super().__init__(title=f"Add model to {view.mgmt_provider}"[:45])
-            prices = None
             tokens_default = None
             self.model_name = discord.ui.TextInput(
                 label="Model id (as the provider API expects)",
                 required=True, max_length=100)
             self.add_item(self.model_name)
-        self.input_price, self.output_price = (
-            discord.ui.TextInput(
-                label=f"{name} $/Mtok (if no cost is reported)", required=False, max_length=16,
-                placeholder="Blank = built-in price, if known",
-                default="" if prices is None else f"{prices[index]:g}")
-            for name, index in (("Input", 0), ("Output", 2)))
         self.max_tokens = discord.ui.TextInput(
-            label="Max completion tokens (blank = default)", required=False,
+            label=f"Longest reply in tokens (blank = {DEFAULT_MAX_TOKENS})", required=False,
             max_length=16, default="" if tokens_default is None else str(tokens_default))
-        self.add_item(self.input_price)
-        self.add_item(self.output_price)
         self.add_item(self.max_tokens)
+        self.make_default = discord.ui.Checkbox()
+        if edit and providers.get(view.mgmt_provider, {}).get("default_model") != view.mgmt_model:
+            self.add_item(discord.ui.Label(
+                text="Make this the default model",
+                description="Used by servers that have not chosen one",
+                component=self.make_default))
 
     async def on_submit(self, interaction: discord.Interaction):
         if not is_superadmin(interaction):
             await interaction.response.send_message("Requires superadmin.", ephemeral=True)
             return
         try:
-            prices = tuple(_usd_field(field) for field in (self.input_price, self.output_price))
-            if (prices[0] is None) != (prices[1] is None):
-                raise ValueError
-            prices = None if prices[0] is None else prices
             max_tokens = int(str(self.max_tokens.value).strip()) if str(self.max_tokens.value).strip() else None
+            if max_tokens is not None and max_tokens < 1:
+                raise ValueError
         except ValueError:
-            self._panel.flash("⚠ Enter both prices or neither, and max tokens as a whole number — nothing saved.")
+            self._panel.flash("⚠ The longest reply must be a whole number of tokens above 0 — nothing saved.")
             await self._panel.rerender(interaction)
             return
         gpt = self._panel.gpt
         if self._edit:
             result = gpt._do_editmodel(self._panel.mgmt_model,
-                                       self._panel.mgmt_provider, prices, max_tokens)
+                                       self._panel.mgmt_provider, max_tokens, self.make_default.value)
         else:
             name = str(self.model_name.value).strip()
             result = gpt._do_addmodel(interaction, name,
-                                      self._panel.mgmt_provider, prices, max_tokens)
+                                      self._panel.mgmt_provider, max_tokens)
             if result.startswith("Added"):
                 self._panel.mgmt_model = name
         self._panel.flash(result)
         await self._panel.rerender(interaction)
 
 
-def _usd_field(field) -> Optional[float]:
-    text = str(field.value).strip().lstrip("$")
-    if not text:
-        return None
-    value = float(text)
-    if not math.isfinite(value) or value < 0:
-        raise ValueError
-    return value
-
-
-class _BudgetModal(discord.ui.Modal):
-    def __init__(self, view: "AiSettingsView", *, everywhere: bool):
-        super().__init__(title="AI budget" if everywhere else f"AI budget for {view.guild.name}"[:45])
+class _LimitsModal(discord.ui.Modal, title="AI spending limits in dollars"):
+    def __init__(self, view: "AiSettingsView"):
+        super().__init__()
         self._panel = view
-        self._guild_id = None if everywhere else view.guild.id
-        stored = view.bot.config.get(self._guild_id, LIMITS_KEY)
-        stored = stored if isinstance(stored, dict) else {}
-        labels = {"server_hour": "Each server, $ per hour" if everywhere else "This server, $ per hour",
-                  "server_day": "Each server, $ per 24 hours" if everywhere else "This server, $ per 24 hours"}
-        if everywhere:
-            labels["bot_day"] = "All servers together, $ per 24 hours"
-        defaults = DEFAULT_LIMITS if everywhere else view.gpt.ledger.limits(None)
+        self._guild_id = view.guild.id
+        shared = view.gpt.ledger.limits(None)
         self.inputs = {}
-        for name, label in labels.items():
-            self.inputs[name] = discord.ui.TextInput(
-                label=label, required=False, max_length=12,
-                placeholder=f"Blank = {defaults[name]:g}",
-                default=f"{stored[name]:g}" if isinstance(stored.get(name), (int, float)) else "")
-            self.add_item(self.inputs[name])
+        for guild_id, name, label, fallback in (
+                (self._guild_id, "server_day", "This server, per 24 hours", shared),
+                (self._guild_id, "server_month", "This server, per 30 days", shared),
+                (None, "server_day", "Any other server, per 24 hours", DEFAULT_LIMITS),
+                (None, "server_month", "Any other server, per 30 days", DEFAULT_LIMITS),
+                (None, "bot_month", "All servers together, per 30 days", DEFAULT_LIMITS)):
+            stored = view.bot.config.get(guild_id, LIMITS_KEY)
+            value = valid_usd(stored.get(name)) if isinstance(stored, dict) else None
+            field = discord.ui.TextInput(
+                label=label, required=False, max_length=12, placeholder=f"Blank = {fallback[name]:g}",
+                default="" if value is None else f"{value:g}")
+            self.inputs[guild_id, name] = field
+            self.add_item(field)
 
     async def on_submit(self, interaction: discord.Interaction):
         if not is_superadmin(interaction):
             await interaction.response.send_message("Requires superadmin.", ephemeral=True)
             return
+        limits = {self._guild_id: {}, None: {}}
         try:
-            limits = {name: _usd_field(field) for name, field in self.inputs.items()}
+            for (guild_id, name), field in self.inputs.items():
+                text = str(field.value).strip().lstrip("$")
+                if not text:
+                    continue
+                value = valid_usd(float(text))
+                if value is None:
+                    raise ValueError
+                limits[guild_id][name] = value
         except ValueError:
             self._panel.flash("⚠ Limits must be dollar amounts of 0 or more — nothing saved.")
             await self._panel.rerender(interaction)
             return
-        limits = {name: value for name, value in limits.items() if value is not None}
-        config = self._panel.bot.config
-        if limits:
-            config.set(self._guild_id, LIMITS_KEY, limits)
-        else:
-            config.rem(self._guild_id, LIMITS_KEY)
-        self._panel.flash("AI budget saved.")
+        for guild_id, values in limits.items():
+            if values:
+                self._panel.bot.config.set(guild_id, LIMITS_KEY, values)
+            else:
+                self._panel.bot.config.rem(guild_id, LIMITS_KEY)
+        self._panel.flash("Spending limits saved.")
         await self._panel.rerender(interaction)
 
 
@@ -1174,44 +1150,6 @@ class _HistorySettingsModal(discord.ui.Modal, title="Conversation history"):
             return
         panel.bot.config.set(panel._cfg_ctx(), "ai_history_min_messages", minimum)
         panel.bot.config.set(panel._cfg_ctx(), "ai_history_max_messages", maximum)
-        await panel.rerender(interaction)
-
-
-class _CacheSettingsModal(discord.ui.Modal, title="Model input cache"):
-    def __init__(self, view):
-        super().__init__()
-        self._panel = view
-        self.provider, self.model = view.mgmt_provider, view.mgmt_model
-        models = view.gpt.llm.get_all_providers()[self.provider].get("models", {})
-        mcfg = models.get(self.model, {})
-        ratio, ttl = cache_policy(mcfg)
-        self.ratio = discord.ui.TextInput(label="Cached input price (% of full price)", default=f"{ratio * 100:g}")
-        self.ttl = discord.ui.TextInput(label="Assumed cache lifetime in seconds (0=off)", default=f"{ttl:g}")
-        self.add_item(self.ratio)
-        self.add_item(self.ttl)
-
-    async def on_submit(self, interaction):
-        panel = self._panel
-        if interaction.user.id != panel.invoker_id or not is_superadmin(interaction):
-            panel.bot.logger.warning("AI model cache settings denied actor=%s", interaction.user.id)
-            await interaction.response.send_message("Requires the panel's superadmin.", ephemeral=True)
-            return
-        try:
-            ratio, ttl = float(self.ratio.value) / 100, float(self.ttl.value)
-            if not (math.isfinite(ratio) and 0 <= ratio <= 1
-                    and math.isfinite(ttl) and 0 <= ttl <= 86400):
-                raise ValueError
-        except ValueError:
-            await interaction.response.send_message(
-                "Cached price must be 0–100% and lifetime 0–86400 seconds.", ephemeral=True)
-            return
-        providers = panel.gpt.llm.get_all_providers()
-        models = providers.get(self.provider, {}).get("models", {})
-        if self.model not in models:
-            await interaction.response.send_message("That model was removed. Reopen settings.", ephemeral=True)
-            return
-        models[self.model].update(cache_input_ratio=ratio, cache_ttl_seconds=ttl)
-        panel.gpt.llm.set_all_providers(providers)
         await panel.rerender(interaction)
 
 
@@ -1288,40 +1226,33 @@ class _ConfirmEveryoneModal(discord.ui.Modal, title="Open these to everyone?"):
             interaction, bucket, selected, universe, confirmed=True)
 
 
-class _PersonalityModal(discord.ui.Modal, title="Set AI personality"):
+class _PersonaModal(discord.ui.Modal, title="Name and personality"):
     def __init__(self, view: "AiSettingsView"):
         super().__init__()
         self._panel = view
-        stored = view.current_personality() or ""
+        self._old_nickname = view.guild.me.nick or ""
+        self._old_prompt = (view.current_personality() or "")[:4000]
+        self.nickname = discord.ui.TextInput(
+            label="Nickname here (blank = none)", required=False, max_length=32, default=self._old_nickname)
         self.prompt = discord.ui.TextInput(
-            label="Personality prompt",
-            style=discord.TextStyle.paragraph,
-            required=True,
-            max_length=4000,
-            default=stored[:4000],
-        )
+            label="Personality (blank = the built-in one)", style=discord.TextStyle.paragraph,
+            required=False, max_length=4000, default=self._old_prompt)
+        self.add_item(self.nickname)
         self.add_item(self.prompt)
 
     async def on_submit(self, interaction: discord.Interaction):
-        self._panel.gpt._do_setpersonality(interaction, str(self.prompt.value))
-        await self._panel.rerender(interaction)
-
-
-class _NicknameModal(discord.ui.Modal, title="Set bot nickname"):
-    def __init__(self, view: "AiSettingsView"):
-        super().__init__()
-        self._panel = view
-        self.nickname = discord.ui.TextInput(
-            label="New nickname", required=True, max_length=32)
-        self.add_item(self.nickname)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        try:
-            await interaction.guild.me.edit(nick=str(self.nickname.value))
-        except discord.Forbidden:
-            await interaction.response.send_message(
-                "I don't have permission to change my nickname here.", ephemeral=True)
+        if not is_admin(interaction):
+            await interaction.response.send_message("Requires admin.", ephemeral=True)
             return
+        await interaction.response.defer()
+        prompt, nickname = str(self.prompt.value), str(self.nickname.value).strip()
+        if prompt != self._old_prompt:
+            self._panel.gpt._do_setpersonality(interaction, prompt)
+        if nickname != self._old_nickname:
+            try:
+                await interaction.guild.me.edit(nick=nickname or None)
+            except discord.HTTPException as error:
+                self._panel.flash(f"⚠ Discord did not let me change my nickname ({error.status}).")
         await self._panel.rerender(interaction)
 
 
@@ -1355,10 +1286,11 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
             self.mgmt_provider = self.provider if self.provider in all_providers \
                 else next(iter(all_providers), None)
             self.mgmt_model = None
-        if self.mgmt_model is not None:
-            models = all_providers.get(self.mgmt_provider, {}).get("models", {})
-            if self.mgmt_model not in models:
-                self.mgmt_model = None
+        info = all_providers.get(self.mgmt_provider, {})
+        models = info.get("models", {})
+        if self.mgmt_model not in models:
+            current = self.model if self.mgmt_provider == self.provider else None
+            self.mgmt_model = next((m for m in (current, info.get("default_model"), *models) if m in models), None)
 
     def flash(self, text: str):
         self._flash = text
@@ -1493,15 +1425,12 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
         if self.page == "server":
             self.add_item(self._row(_CatalogSelect(self, "provider")))
             self.add_item(self._row(_CatalogSelect(self, "model")))
-            self.add_item(self._row(self._history_select("min")))
-            self.add_item(self._row(self._history_select("max")))
+            self.add_item(self._row(self._history_select()))
             self.add_item(self._row(self._tool_budget_select()))
             self._add_gate_sections()
             self.add_item(self._row(self._ai_toggle_button(),
-                                    self._personality_button(),
-                                    self._nickname_button(),
-                                    *([self._crud_button(
-                                        "💵 AI budget", opener=lambda: _BudgetModal(self, everywhere=False))]
+                                    self._persona_button(),
+                                    *([self._crud_button("💵 Spending limits", opener=lambda: _LimitsModal(self))]
                                       if self.is_super else [])))
         elif self.page == "agentops":
             self._add_tool_sections(
@@ -1514,6 +1443,8 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
             self.add_item(self._row(_CatalogSelect(self, "provider")))
             self.add_item(self._row(_CatalogSelect(self, "model")))
             has_model = self.mgmt_model is not None
+            if has_model:
+                self.add_item(self._row(self._reasoning_select()))
             providers = self.gpt.llm.get_all_providers()
             is_default = has_model and providers.get(self.mgmt_provider, {}) \
                 .get("default_model") == self.mgmt_model
@@ -1522,12 +1453,8 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
                                   opener=lambda: _ModelModal(self, edit=False)),
                 self._crud_button("✏ Edit model", disabled=not has_model,
                                   opener=lambda: _ModelModal(self, edit=True)),
-                self._remove_model_button(disabled=not has_model),
-                self._default_model_button(disabled=not has_model or is_default),
-                self._crud_button("Input cache", disabled=not has_model,
-                                  opener=lambda: _CacheSettingsModal(self)),
+                self._remove_model_button(disabled=not has_model or is_default),
             ))
-            self.add_item(self._row(self._reasoning_select()))
             self.add_item(self._row(
                 self._crud_button("➕ Add provider",
                                   opener=lambda: _AddProviderModal(self)),
@@ -1536,8 +1463,6 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
                 self._crud_button("🗑 Remove provider",
                                   style=discord.ButtonStyle.danger,
                                   opener=lambda: _RemoveProviderModal(self)),
-                self._crud_button("💵 AI budget",
-                                  opener=lambda: _BudgetModal(self, everywhere=True)),
             ))
         elif self.page == "mcp":
             self._add_tool_sections(
@@ -1562,24 +1487,21 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
         return body[:3900]
 
     def _server_text(self):
-        minimum, maximum = history_bounds(self.bot.config, self._cfg_ctx())
-        return (
-            f"## AI settings — {self.guild.name}\n"
-            f"**AI replies:** {'ON' if self._ai_enabled() else 'OFF'}\n"
-            f"**Provider / model:** {self.provider} / **{self.model}**\n"
-            f"**History:** {minimum}–{maximum} messages "
-            f"(grows toward {maximum} while cached, then drops to {minimum})\n"
-            f"**AI budget:** {self._budget_text()}"
-        )
-
-    def _budget_text(self):
         ledger, guild_id = self.gpt.ledger, self.guild.id
         limits = ledger.limits(guild_id)
-        text = (f"${ledger.spent(HOUR, guild_id):.2f} of ${limits['server_hour']:.2f} in the last hour · "
-                f"${ledger.spent(DAY, guild_id):.2f} of ${limits['server_day']:.2f} in the last 24 hours")
-        if ledger.spent(DAY) >= limits["bot_day"]:
-            text += "\n⚠ The budget shared by all servers is used up."
-        return text
+        lines = [
+            f"## AI settings — {self.guild.name}",
+            f"**Model:** {self.model} ({self.provider})",
+            f"**Spent here:** ${ledger.spent(DAY, guild_id):.2f} of ${limits['server_day']:.2f} in 24 hours · "
+            f"${ledger.spent(MONTH, guild_id):.2f} of ${limits['server_month']:.2f} in 30 days",
+        ]
+        spent = ledger.spent(MONTH)
+        if self.is_super:
+            lines.append(f"**All servers:** ${spent:.2f} of ${limits['bot_month']:.2f} in 30 days · "
+                         f"superadmins ${ledger.spent(MONTH, exempt=True):.2f}, not limited")
+        elif spent >= limits["bot_month"]:
+            lines.append("⚠ The budget shared by all servers is used up.")
+        return "\n".join(lines)
 
     def _agentops_text(self):
         wl = self._whitelist_names()
@@ -1600,54 +1522,15 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
         )
 
     def _providers_text(self):
-        all_providers = self.gpt.llm.get_all_providers()
-        pid = self.mgmt_provider
-        info = all_providers.get(pid, {})
-        default_model = info.get("default_model")
-        rows = []
-        for m, mcfg in info.get("models", {}).items():
-            if not isinstance(mcfg, dict):
-                mcfg = {}
-            prices = token_prices(pid, m, mcfg)
-            rows.append((
-                f"{m}{' (default)' if m == default_model else ''}",
-                "?" if prices is None else f"{prices[0]:g}/{prices[2]:g}",
-                mcfg.get("reasoning_effort") or "default",
-                str(mcfg.get("max_completion_tokens", "—")),
-            ))
-        if rows:
-            name_w = max(len(r[0]) for r in rows)
-            cost_w = max(len("$in/out"), max(len(r[1]) for r in rows))
-            level_w = max(len("reasoning"), max(len(r[2]) for r in rows))
-            header = (f"{'model'.ljust(name_w)}  {'$in/out'.rjust(cost_w)}  "
-                      f"{'reasoning'.ljust(level_w)}  max_tok")
-            body_lines = [
-                f"{r[0].ljust(name_w)}  {r[1].rjust(cost_w)}  {r[2].ljust(level_w)}  {r[3]}"
-                for r in rows
-            ]
-            table = "```\n" + "\n".join([header] + body_lines) + "\n```"
-            if len(table) > 1800:
-                table = table[:1780].rstrip() + "\n…```"
-        else:
-            table = "*no models*"
-        limits = self.gpt.ledger.limits(None)
-        overview = " · ".join(
-            f"{p} {'✅' if self.gpt.provider_key_status(p, pi).startswith('✅') else '❌'}"
-            f" ({len(pi.get('models', {}))})"
-            for p, pi in all_providers.items()
-        )
-        return (
-            "## AI settings — Models & Providers\n"
-            "Global catalog — changes here affect every server this bot is in.\n"
-            f"**{info.get('name', pid)} ({pid})** — {info.get('base_url') or '*built-in provider*'}\n"
-            f"{table}\n"
-            "Prices are per million tokens and used only when the provider does not report "
-            "what a request cost; `?` counts at the highest known price.\n"
-            f"**AI budget:** ${self.gpt.ledger.spent(DAY):.2f} of ${limits['bot_day']:.2f} in the last "
-            f"24 hours for all servers; each server gets ${limits['server_hour']:.2f} per hour and "
-            f"${limits['server_day']:.2f} per 24 hours unless it has its own.\n"
-            f"**All providers (key · models):** {overview}"
-        )
+        info = self.gpt.llm.get_all_providers().get(self.mgmt_provider, {})
+        lines = ["## AI settings — Models & Providers",
+                 "Changes here affect every server this bot is in.",
+                 f"**{info.get('name', self.mgmt_provider)}** — {info.get('base_url') or '*built-in address*'}"]
+        if self.mgmt_model is not None:
+            entry = info["models"][self.mgmt_model] or {}
+            longest = entry.get("max_completion_tokens", entry.get("max_tokens", DEFAULT_MAX_TOKENS))
+            lines.append(f"**{self.mgmt_model}** — replies up to {longest} tokens")
+        return "\n".join(lines)
 
     def _mcp_text(self):
         mcp_on = bool(self.bot.config.get_global(ENABLE_CONFIG_KEY, False))
@@ -1677,15 +1560,15 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
         btn.callback = cb
         return btn
 
-    def _personality_button(self):
-        btn = discord.ui.Button(label="✏ Personality",
+    def _persona_button(self):
+        btn = discord.ui.Button(label="✏ Name & personality",
                                 style=discord.ButtonStyle.secondary)
 
         async def cb(interaction: discord.Interaction):
             if not is_admin(interaction):
                 await interaction.response.send_message("Requires admin.", ephemeral=True)
                 return
-            await interaction.response.send_modal(_PersonalityModal(self))
+            await interaction.response.send_modal(_PersonaModal(self))
 
         btn.callback = cb
         return btn
@@ -1709,20 +1592,15 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
         select.callback = cb
         return select
 
-    def _history_select(self, bound):
-        minimum, maximum = history_bounds(self.bot.config, self._cfg_ctx())
-        current = minimum if bound == "min" else maximum
-        values = {1, 5, 10, 15, 20, 25, 30, 40, 50, 60, 75, 100,
-                  150, 200, 300, 500, 1000, minimum, maximum}
-        label = "Min" if bound == "min" else "Max"
+    def _history_select(self):
+        current = history_bounds(self.bot.config, self._cfg_ctx())
         options = [discord.SelectOption(
-            label=f"{label}: {value} messages", value=str(value), default=value == current)
-            for value in sorted(values) if bound == "min" or value >= minimum]
-        options.append(discord.SelectOption(
-            label="Custom min / max…", value="custom",
-            description="Enter any bounds from 1 to 1000 messages"))
-        select = discord.ui.Select(
-            placeholder=f"History {label}: {current} messages", options=options)
+            label=f"History: {low}–{high} messages", value=f"{low} {high}", default=(low, high) == current,
+            description="Reads the lower number, growing to the higher while the chat stays active")
+            for low, high in sorted({*HISTORY_PRESETS, current})]
+        options.append(discord.SelectOption(label="Other…", value="custom",
+                                            description="Enter any bounds from 1 to 1000 messages"))
+        select = discord.ui.Select(options=options)
 
         async def cb(interaction):
             if interaction.user.id != self.invoker_id or not is_admin(interaction):
@@ -1732,35 +1610,13 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
             if select.values[0] == "custom":
                 await interaction.response.send_modal(_HistorySettingsModal(self))
                 return
-            value = int(select.values[0])
-            minimum, maximum = history_bounds(self.bot.config, self._cfg_ctx())
-            if bound == "min":
-                minimum, maximum = value, max(value, maximum)
-            elif value < minimum:
-                self.flash("Max must be at least Min. Settings refreshed; try again.")
-                await self.rerender(interaction)
-                return
-            else:
-                maximum = value
+            minimum, maximum = map(int, select.values[0].split())
             self.bot.config.set(self._cfg_ctx(), "ai_history_min_messages", minimum)
             self.bot.config.set(self._cfg_ctx(), "ai_history_max_messages", maximum)
             await self.rerender(interaction)
 
         select.callback = cb
         return select
-
-    def _nickname_button(self):
-        btn = discord.ui.Button(label="🏷 Nickname",
-                                style=discord.ButtonStyle.secondary)
-
-        async def cb(interaction: discord.Interaction):
-            if not is_admin(interaction):
-                await interaction.response.send_message("Requires admin.", ephemeral=True)
-                return
-            await interaction.response.send_modal(_NicknameModal(self))
-
-        btn.callback = cb
-        return btn
 
     def _preset_button(self, label, saver, value):
         btn = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary)
@@ -1806,28 +1662,7 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
         btn.callback = cb
         return btn
 
-    def _default_model_button(self, *, disabled):
-        btn = discord.ui.Button(label="Make default",
-                                style=discord.ButtonStyle.secondary,
-                                disabled=disabled)
-
-        async def cb(interaction: discord.Interaction):
-            if not is_superadmin(interaction):
-                await interaction.response.send_message(
-                    "Requires superadmin (this edits global bot config).",
-                    ephemeral=True)
-                return
-            self.flash(self.gpt._do_setdefaultmodel(
-                self.mgmt_provider, self.mgmt_model))
-            await self.rerender(interaction)
-
-        btn.callback = cb
-        return btn
-
     def _reasoning_select(self):
-        if self.mgmt_model is None:
-            return discord.ui.Select(placeholder="Select a model to set its reasoning level", disabled=True,
-                                     options=[discord.SelectOption(label="No model selected", value="default")])
         provider, model = self.mgmt_provider, self.mgmt_model
         entry = self.gpt.llm.get_all_providers()[provider]["models"][model]
         current = (entry or {}).get("reasoning_effort") or "default"

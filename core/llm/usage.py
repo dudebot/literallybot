@@ -27,7 +27,6 @@ _USD_PER_MTOK: Dict[str, Dict[str, tuple]] = {
         "grok-4-fast": (0.20, 0.20, 0.50),
     },
 }
-_FREE = (0.0, 0.0, 0.0)
 _HIGHEST = tuple(max(prices[i] for models in _USD_PER_MTOK.values() for prices in models.values())
                  for i in range(3))
 UNKNOWN_REQUEST_USD = 0.05
@@ -41,31 +40,15 @@ def valid_usd(value) -> Optional[float]:
     return float(value) if math.isfinite(value) and value >= 0 else None
 
 
-def configured_prices(model_info) -> Optional[tuple]:
-    try:
-        prompt = float(model_info["cost_per_mtok_input"])
-        completion = float(model_info["cost_per_mtok_output"])
-        ratio = float(model_info.get("cache_input_ratio", 0.10))
-    except (KeyError, TypeError, ValueError):
-        return None
-    prices = (prompt, prompt * ratio, completion)
-    return prices if all(valid_usd(price) is not None for price in prices) else None
+def is_free(provider: str, model: str, provider_info: Dict) -> bool:
+    return (not provider_info.get("requires_api_key", True)
+            or provider == "openrouter" and model.endswith(":free"))
 
 
-def token_prices(provider: str, model: str, model_info=None) -> Optional[tuple]:
-    configured = configured_prices(model_info or {})
-    if configured is not None:
-        return configured
-    if provider == "ollama" or (provider == "openrouter" and model.endswith(":free")):
-        return _FREE
+def token_prices(provider: str, model: str) -> Optional[tuple]:
     matches = [known for known in _USD_PER_MTOK.get(provider, {}) if model == known
                or model.startswith(known) and re.match(r"-(\d|latest)", model[len(known):])]
     return _USD_PER_MTOK[provider][max(matches, key=len)] if matches else None
-
-
-def is_free(provider: str, model: str, model_info=None) -> bool:
-    prices = token_prices(provider, model, model_info)
-    return prices is not None and not any(prices)
 
 
 @dataclass
@@ -84,15 +67,18 @@ class UsageRecord:
     requests: int = 1
 
 
-def set_cost(record: UsageRecord, model_info=None, reported=None) -> None:
+def set_cost(record: UsageRecord, *, free: bool = False, reported=None) -> None:
     if reported is not None:
         record.cost_usd, record.cost_source = reported, REPORTED
         return
-    prices = token_prices(record.provider, record.model, model_info)
+    if free:
+        record.cost_usd, record.cost_source = 0.0, ESTIMATED
+        return
+    prices = token_prices(record.provider, record.model)
     record.cost_source = ASSUMED if prices is None else ESTIMATED
     if prices is None:
         prices = _HIGHEST
-    if any(prices) and not record.total_tokens:
+    if not record.total_tokens:
         record.cost_usd, record.cost_source = UNKNOWN_REQUEST_USD, ASSUMED
         return
     prompt_price, cached_price, completion_price = prices
@@ -100,8 +86,7 @@ def set_cost(record: UsageRecord, model_info=None, reported=None) -> None:
     cost = ((record.prompt_tokens - cached) * prompt_price
             + cached * cached_price
             + record.completion_tokens * completion_price) / 1_000_000
-    if (record.provider == "xai" and record.prompt_tokens >= 200_000
-            and configured_prices(model_info or {}) is None):
+    if record.provider == "xai" and record.prompt_tokens >= 200_000:
         cost *= 2
     record.cost_usd = round(cost, 8)
 
