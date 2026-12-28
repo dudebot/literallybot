@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 import openai
 
 from pydantic_ai import Agent, capture_run_messages
-from pydantic_ai.exceptions import UsageLimitExceeded
+from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded
 from pydantic_ai.direct import model_request
 from pydantic_ai.messages import (
     ModelMessage,
@@ -24,7 +24,7 @@ from pydantic_ai.messages import (
     ImageUrl,
     ToolReturnPart,
 )
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.openrouter import OpenRouterModel
@@ -35,7 +35,7 @@ from pydantic_ai.providers.ollama import OllamaProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.openrouter import OpenRouterProvider
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import Tool
+from pydantic_ai.tools import Tool, ToolDefinition
 from pydantic_ai.usage import RequestUsage, UsageLimits
 
 from .usage import UsageRecord, estimate_cost
@@ -47,9 +47,10 @@ class _OpenAIChatModel(OpenAIChatModel):
             return RequestUsage()
         prompt = raw.prompt_tokens_details
         completion = raw.completion_tokens_details
+        prompt_tokens = raw.prompt_tokens or 0
         return RequestUsage(
-            input_tokens=raw.prompt_tokens or 0,
-            output_tokens=raw.completion_tokens or 0,
+            input_tokens=prompt_tokens,
+            output_tokens=max(raw.completion_tokens or 0, (raw.total_tokens or 0) - prompt_tokens),
             cache_read_tokens=getattr(prompt, "cached_tokens", 0) or 0,
             input_audio_tokens=getattr(prompt, "audio_tokens", 0) or 0,
             output_audio_tokens=getattr(completion, "audio_tokens", 0) or 0,
@@ -69,6 +70,8 @@ PROVIDER_ALIASES: Dict[str, str] = {
 
 DEFAULT_PROVIDER = "xai"
 DEFAULT_MAX_TOKENS = 3000
+REASONING_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+REASONING_CHECK_TIMEOUT = 60
 
 DEFAULT_PROVIDERS: Dict[str, Any] = {
     "xai": {
@@ -208,7 +211,21 @@ class LLMClient:
         return self.config.get(None, api_key_name, scope="global") or os.environ.get(api_key_name)
 
     def error_details(self, error: BaseException) -> str:
-        text = "".join(traceback.format_exception(error)).strip()
+        return self._redact("".join(traceback.format_exception(error)).strip())
+
+    def provider_message(self, error: BaseException) -> str:
+        if not isinstance(error, ModelHTTPError):
+            return self._redact(str(error)) or type(error).__name__
+        if error.status_code == 401:
+            return "The API key was rejected (HTTP 401)."
+        body = error.body
+        if isinstance(body, dict):
+            body = body.get("error") or body.get("message") or body
+        if isinstance(body, dict):
+            body = body.get("message") or body
+        return self._redact(f"{body or 'No details given.'} (HTTP {error.status_code})")
+
+    def _redact(self, text: str) -> str:
         for provider in {DEFAULT_PROVIDER, *self.get_all_providers()}:
             key = (self._get_api_key(provider) or "").strip()
             if key:
@@ -260,6 +277,7 @@ class LLMClient:
 
     def _build_settings(
         self,
+        provider: str,
         provider_info: Dict[str, Any],
         model: str,
         metadata: Optional[Dict],
@@ -273,10 +291,20 @@ class LLMClient:
         )
         settings: Dict[str, Any] = {"max_tokens": max_tokens}
 
-        if api_type != "anthropic":
-            if "reasoning_effort" in model_info:
-                settings["openai_reasoning_effort"] = model_info["reasoning_effort"]
+        level = model_info.get("reasoning_effort")
+        if level:
+            if api_type == "anthropic":
+                if level == "none":
+                    settings["anthropic_thinking"] = {"type": "disabled"}
+                else:
+                    settings["anthropic_thinking"] = {"type": "adaptive"}
+                    settings["anthropic_effort"] = level
+            elif provider == "openrouter":
+                settings["openrouter_reasoning"] = {"effort": level}
+            else:
+                settings["openai_reasoning_effort"] = level
 
+        if api_type != "anthropic":
             if metadata is not None:
                 settings["extra_body"] = {"metadata": metadata}
                 settings["openai_store"] = True
@@ -287,6 +315,38 @@ class LLMClient:
                     }
 
         return settings
+
+    async def check_reasoning_level(self, provider: str, model: str, level: str) -> None:
+        provider_info = self.get_all_providers()[provider]
+        models = provider_info.get("models") or {}
+        provider_info = {**provider_info, "models": {
+            **models, model: {**(models.get(model) or {}), "reasoning_effort": level}}}
+        pai_model = self._build_model(provider, model, provider_info,
+                                      self._resolve_api_key(provider, provider_info))
+        pai_model.client.max_retries = 0
+        settings = self._build_settings(provider, provider_info, model, None)
+        if provider == "openrouter":
+            settings["openrouter_provider"] = {"require_parameters": True}
+        tool = ToolDefinition(name="stay_quiet", description="End without a reply.",
+                              parameters_json_schema={"type": "object", "properties": {}})
+
+        async def request():
+            async with pai_model:
+                return await model_request(
+                    pai_model, [PaiModelRequest(parts=[UserPromptPart(content="Reply with OK.")])],
+                    model_settings=settings,
+                    model_request_parameters=ModelRequestParameters(function_tools=[tool]),
+                )
+
+        try:
+            response = await asyncio.wait_for(request(), REASONING_CHECK_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise TimeoutError(f"No answer within {REASONING_CHECK_TIMEOUT} seconds.") from None
+        usage = _usage_from_pai(response.usage, provider=provider, model=model,
+                                model_info=_model_info(provider_info, model))
+        self._log_usage(usage, None)
+        if level == "none" and usage.reasoning_tokens:
+            raise ValueError("The provider accepted 'none' but the model still used reasoning tokens.")
 
     async def chat(
         self,
@@ -301,7 +361,7 @@ class LLMClient:
         api_key = self._resolve_api_key(provider, provider_info)
 
         pai_model = self._build_model(provider, model, provider_info, api_key)
-        settings = self._build_settings(provider_info, model, metadata)
+        settings = self._build_settings(provider, provider_info, model, metadata)
         if any(message.get("images") for message in messages):
             settings["openai_store"] = False
 
@@ -344,7 +404,7 @@ class LLMClient:
             if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
                 raise ValueError("max_retries must be a nonnegative integer.")
             pai_model.client.max_retries = max_retries
-        settings = self._build_settings(provider_info, model, metadata)
+        settings = self._build_settings(provider, provider_info, model, metadata)
         if any(message.get("images") for message in messages):
             settings["openai_store"] = False
 

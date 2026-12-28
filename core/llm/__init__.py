@@ -5,6 +5,7 @@ from .client import (
     AgentRunLimitExceeded,
     PROVIDER_ALIASES,
     DEFAULT_PROVIDER,
+    REASONING_LEVELS,
 )
 from .usage import UsageRecord
 
@@ -16,4 +17,5 @@ __all__ = [
     "UsageRecord",
     "PROVIDER_ALIASES",
     "DEFAULT_PROVIDER",
+    "REASONING_LEVELS",
 ]

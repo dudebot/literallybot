@@ -14,7 +14,7 @@ from typing import Dict, List, Optional, Any
 from core.panels import InvokerOnlyView, panel_slash_pin
 from core.permissions import is_admin, is_superadmin
 from core.messages import recursive_split, sanitize_outbound_text
-from core.llm import LLMClient, PROVIDER_ALIASES, DEFAULT_PROVIDER
+from core.llm import LLMClient, PROVIDER_ALIASES, DEFAULT_PROVIDER, REASONING_LEVELS
 from core.ops import ORIGIN_COG, ORIGIN_CORE, OpContext, OpScope, registry
 from core.agent_gate import agent_universe, resolve_agent_tools, guild_call_denied
 from core.agent_loop import (run_agent_turn, log_agentic_usage,
@@ -99,6 +99,7 @@ class Gpt(commands.Cog):
         self._channel_locks = WeakValueDictionary()
         self._image_cache = ImageCache(logger=self.logger)
         self._image_selections = OrderedDict()
+        self._reasoning_lock = asyncio.Lock()
 
     def _current_model_info(self, ctx) -> Dict[str, Any]:
         pc = self.get_provider_config(ctx)
@@ -503,7 +504,7 @@ class Gpt(commands.Cog):
                 response = response.replace("\n\n", "\n").replace("\\n\\n", "\\n")
 
                 if not response.strip():
-                    await ctx.send("The model returned an empty response (likely spent its whole token budget thinking). Try again or check the model's reasoning_effort setting.")
+                    await ctx.send("The model returned an empty response (likely spent its whole token budget thinking). Try again or ask the bot operator to lower its reasoning level in /aisettings → Models & Providers.")
                     return
 
                 is_compliant, checked_response = self.check_message_compliance(ctx, response)
@@ -692,6 +693,33 @@ class Gpt(commands.Cog):
                                             self.cooldown_config()[0])
         cost_str = "unset → pricy" if cost is None else f"${cost:g}/Mtok out"
         return f"Updated '{model_name}' ({cost_str}, {tier} tier: {base:g}s burst spacing)"
+
+    async def _do_setreasoning(self, ctx, provider: str, model: str, level: Optional[str]) -> str:
+        async with self._reasoning_lock:
+            def entry(providers):
+                return providers.get(provider, {}).get("models", {}).get(model)
+
+            if entry(self.llm.get_all_providers()) is None:
+                return "That model no longer exists."
+            if level is not None:
+                try:
+                    await self.llm.check_reasoning_level(provider, model, level)
+                except Exception as e:
+                    self.logger.warning("Reasoning level %s not saved for %s/%s: %s", level, provider,
+                                        model, self.llm.provider_message(e))
+                    return (f"⚠ Reasoning level '{level}' was not saved for {model}. "
+                            f"{self.llm.provider_message(e)}")
+            if not is_superadmin(ctx):
+                return "Requires superadmin; nothing saved."
+            all_providers = self.llm.get_all_providers()
+            if entry(all_providers) is None:
+                return "That model no longer exists."
+            if level is None:
+                entry(all_providers).pop("reasoning_effort", None)
+            else:
+                entry(all_providers)["reasoning_effort"] = level
+            self.llm.set_all_providers(all_providers)
+            return f"Reasoning level for {model} is now {level or 'the provider default'}."
 
     async def _do_setapikey(self, provider: str, api_key: str, key_usage_hint: str = "/aisettings → Models & Providers") -> List[str]:
         config = self.bot.config
@@ -1550,6 +1578,7 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
                 self._crud_button("Input cache", disabled=not has_model,
                                   opener=lambda: _CacheSettingsModal(self)),
             ))
+            self.add_item(self._row(self._reasoning_select()))
             self.add_item(self._row(
                 self._crud_button("➕ Add provider",
                                   opener=lambda: _AddProviderModal(self)),
@@ -1625,15 +1654,19 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
                 f"{m}{' (default)' if m == default_model else ''}",
                 "—" if cost is None else f"{cost:g}",
                 tier,
+                mcfg.get("reasoning_effort") or "default",
                 str(mcfg.get("max_completion_tokens", "—")),
             ))
         if rows:
             name_w = max(len(r[0]) for r in rows)
             cost_w = max(len("$/Mtok"), max(len(r[1]) for r in rows))
             tier_w = max(len("tier"), max(len(r[2]) for r in rows))
-            header = f"{'model'.ljust(name_w)}  {'$/Mtok'.rjust(cost_w)}  {'tier'.ljust(tier_w)}  max_tok"
+            level_w = max(len("reasoning"), max(len(r[3]) for r in rows))
+            header = (f"{'model'.ljust(name_w)}  {'$/Mtok'.rjust(cost_w)}  {'tier'.ljust(tier_w)}  "
+                      f"{'reasoning'.ljust(level_w)}  max_tok")
             body_lines = [
-                f"{r[0].ljust(name_w)}  {r[1].rjust(cost_w)}  {r[2].ljust(tier_w)}  {r[3]}"
+                f"{r[0].ljust(name_w)}  {r[1].rjust(cost_w)}  {r[2].ljust(tier_w)}  "
+                f"{r[3].ljust(level_w)}  {r[4]}"
                 for r in rows
             ]
             table = "```\n" + "\n".join([header] + body_lines) + "\n```"
@@ -1828,6 +1861,40 @@ class AiSettingsView(InvokerOnlyView, discord.ui.LayoutView):
 
         btn.callback = cb
         return btn
+
+    def _reasoning_select(self):
+        if self.mgmt_model is None:
+            return discord.ui.Select(placeholder="Select a model to set its reasoning level", disabled=True,
+                                     options=[discord.SelectOption(label="No model selected", value="default")])
+        provider, model = self.mgmt_provider, self.mgmt_model
+        entry = self.gpt.llm.get_all_providers()[provider]["models"][model]
+        current = (entry or {}).get("reasoning_effort") or "default"
+        select = discord.ui.Select(placeholder=f"Reasoning: {current}", options=[
+            discord.SelectOption(label="Reasoning: provider default", value="default",
+                                 description="Send no level; the provider chooses, often a high one",
+                                 default=current == "default"),
+            *(discord.SelectOption(label=f"Reasoning: {level}", value=level,
+                                   description="No reasoning; fastest and cheapest" if level == "none" else None,
+                                   default=current == level)
+              for level in REASONING_LEVELS)])
+
+        async def cb(interaction: discord.Interaction):
+            if not is_superadmin(interaction):
+                await interaction.response.send_message(
+                    "Requires superadmin (this edits global bot config).",
+                    ephemeral=True)
+                return
+            level = None if select.values[0] == "default" else select.values[0]
+            if level is not None:
+                self.flash(f"Checking reasoning level '{level}' with {model}…")
+                await self.rerender(interaction)
+            else:
+                await interaction.response.defer()
+            self.flash(await self.gpt._do_setreasoning(interaction, provider, model, level))
+            await self.rerender(interaction)
+
+        select.callback = cb
+        return select
 
     def _mcp_server_toggle_button(self):
         enabled = bool(self.bot.config.get_global(ENABLE_CONFIG_KEY, False))

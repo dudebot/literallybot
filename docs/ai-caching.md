@@ -82,9 +82,11 @@ A signed-URL 403/404 refreshes the source message once, then retries.
 ## Usage and cost logs
 
 Each model request logs an `llm_usage` line with prompt, cached prompt,
-completion and reasoning tokens and an estimated cost. Token counts are read
-from the provider response; reasoning tokens are reported separately and not
-added to completion tokens again.
+completion and reasoning tokens and an estimated cost. Completion tokens
+include reasoning tokens, which are billed as output. xAI leaves them out of its
+own `completion_tokens` count, so the bot uses `total_tokens` minus prompt
+tokens when that is larger. The separate reasoning count is a part of
+completion tokens, not an addition.
 
 Each chat turn also appends one row to `logs/agent_tools/YYYY-MM-DD.jsonl`
 (`core/tool_telemetry.py`): the ordered tool calls with status and timing,

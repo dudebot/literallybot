@@ -17,6 +17,7 @@ _PRICING_USD_PER_MTOK: Dict[str, Dict[str, tuple]] = {
         "claude-opus-4-8": (5.00, 25.00),
     },
     "xai": {
+        "grok-4.7": (2.00, 6.00),
         "grok-4.6": (2.00, 6.00),
         "grok-4.5": (2.00, 6.00),
         "grok-4.3": (1.25, 2.50),
@@ -89,8 +90,8 @@ def estimate_cost(record: UsageRecord, model_info=None) -> Optional[float]:
         prompt_price, completion_price = prices
         cached_price = prompt_price
         if record.provider == "xai":
-            for prefix, price in (("grok-4.6", 0.50), ("grok-4.5", 0.30),
-                                  ("grok-4.3", 0.20), ("grok-4.20", 0.20)):
+            for prefix, price in (("grok-4.7", 0.50), ("grok-4.6", 0.50),
+                                  ("grok-4.5", 0.30), ("grok-4.3", 0.20), ("grok-4.20", 0.20)):
                 if record.model.startswith(prefix):
                     cached_price = price
                     if record.prompt_tokens >= 200_000:

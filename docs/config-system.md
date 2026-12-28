@@ -374,6 +374,27 @@ superadmins under `/aisettings` → Models & Providers → **Input cache**:
 
 xAI requests carry a stable `x-grok-conv-id` per guild/channel/model.
 
+### Reasoning level
+
+`reasoning_effort` in `ai_providers[provider].models[model]` sets how much a
+model reasons before it answers: `none`, `minimal`, `low`, `medium`, `high`,
+`xhigh` or `max`. Superadmins set it under `/aisettings` → Models & Providers →
+**Reasoning**. It applies to every server, from the next message.
+
+- **Provider default** removes the key, so no level is sent. That default can
+  be high: xAI's for `grok-4.7` is.
+- Models accept different levels, and the bot keeps no list of them. Choosing a
+  level sends one small request with it. The level is saved only if the provider
+  accepts; otherwise the old value stays and the panel shows the error. The
+  check gives up after 60 seconds.
+- That request includes a tool because chat always sends one, and some OpenAI
+  models accept a level only without tools.
+- OpenAI-compatible providers get the level as `reasoning_effort`, OpenRouter as
+  `reasoning.effort`. Anthropic models get adaptive thinking with that effort,
+  or thinking disabled for `none`; models without adaptive thinking, such as
+  Claude Haiku 4.5, reject the other levels.
+- A level edited into the file by hand is sent unchecked.
+
 ### Guild tool effort
 
 `ai_tool_budget`: guild-scoped integer, default 8, read clamped to 1–16.
