@@ -62,6 +62,26 @@ def main():
               f"{med('requests'):>14}{med('prompt_tokens'):>12}{cached:>9}"
               f"{med('completion_tokens'):>16}{cost:>10}{reported:>11}")
 
+    print("\ncost source                   runs  cost_usd")
+    by_source = defaultdict(list)
+    for r in runs:
+        if r.get('cost_source'):
+            by_source[r['cost_source']].append(r['cost_usd'])
+    for source, costs in sorted(by_source.items(), key=lambda kv: -sum(kv[1])) or [("(none)", [])]:
+        print(f"  {source:<28}{len(costs):>5}{sum(costs):>10.4f}")
+
+    print("\nerrors                                    runs  cost_usd  latest (time, guild, message)")
+    by_error = defaultdict(list)
+    for r in runs:
+        if r.get('error'):
+            by_error[r['error']].append(r)
+    for error, rows in sorted(by_error.items(), key=lambda kv: -len(kv[1])):
+        last = rows[-1]
+        print(f"  {error[:40]:<40}{len(rows):>5}{sum(r['cost_usd'] for r in rows):>10.4f}"
+              f"  {last['ts']} {last['guild_id']} {last['message_id']}")
+    if not by_error:
+        print("  (none)")
+
     print("\nper tool                      calls   ok  err  refused  median_ms")
     by_tool = defaultdict(list)
     for c in calls:

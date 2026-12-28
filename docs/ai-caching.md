@@ -76,25 +76,33 @@ tokens when that is larger. The separate reasoning count is a part of
 completion tokens, not an addition.
 
 Each chat turn also appends one row to `logs/agent_tools/YYYY-MM-DD.jsonl`
-(`core/tool_telemetry.py`): the ordered tool calls with status and timing,
-plus `requests`, `prompt_tokens`, `cached_prompt_tokens`,
-`completion_tokens`, `reasoning_tokens`, `cost_usd` and `cost_source` (the least
-certain one in the turn). Rows never hold
-arguments or results. `venv/bin/python scripts/tool_usage.py [--days N]
-[--guild ID] [--model NAME]` summarizes them, with a per-model table.
+(`core/tool_telemetry.py`): the Discord `message_id`, the ordered tool calls with
+status and timing, `requests`, `prompt_tokens`, `cached_prompt_tokens`,
+`completion_tokens`, `reasoning_tokens`, `cost_usd`, `cost_source` (the least
+certain one in the turn) and, for a failed turn, `error`: the error type and HTTP
+status, such as `ModelHTTPError 403`. Rows never hold message text, arguments,
+results or a provider's error text; look the message up in the bot's log for
+those. `venv/bin/python scripts/tool_usage.py [--days N] [--guild ID]
+[--model NAME]` summarizes them by model, cost source, error and tool.
 
 `cost_source` says where a cost came from:
 
-- `reported`: the provider's own price. xAI returns `usage.cost_in_usd_ticks`
-  (10^10 per dollar). OpenRouter returns `usage.cost`; with your own upstream
-  key, the upstream charge is added.
-- `estimated`: tokens times price, for providers that return only tokens, such
-  as OpenAI and Anthropic, from the table in `core/llm/usage.py`. Local
-  providers (`requires_api_key: false`) and OpenRouter `:free` models are $0.
-- `assumed`: no price is known. Tokens are charged at the highest price in that
-  table. A request with no token counts, or one that timed out or was cancelled
-  and may still be billed, counts as $0.05.
+- `reported`: the price in the response's usage object, whichever provider sent
+  it: `cost_in_usd_ticks` (10^10 per dollar), else `cost` in dollars, plus
+  `cost_details.upstream_inference_cost` when `is_byok` is true. A value that is
+  not a finite number of at least 0 is ignored.
+- `estimated`: tokens times the price in the
+  [genai-prices](https://github.com/pydantic/genai-prices) package, found by the
+  provider's base URL, or by its ID when it has none. Update the package for new
+  models. Models whose ID ends in `:free` and local providers
+  (`requires_api_key: false`) are $0.
+- `assumed`: no price is known. Tokens count as $5 per million in and $30 per
+  million out. A request with no token counts, or one that timed out or was
+  cancelled and may still be billed, counts as $0.05.
 
-A failed turn keeps the cost of the requests that completed. A request the
-provider refused with an HTTP error, or that never connected, costs nothing.
-These costs feed the [AI budgets](config-system.md#ai-budgets).
+A failed turn keeps the cost of the requests that completed. A request answered
+with HTTP 403 also counts as $0.05, because a provider may charge for a request
+it refuses under its usage rules; xAI documents that amount. An account without
+credit gets a 403 too and counts the same. Other HTTP errors and failed
+connections cost nothing. These costs feed the
+[AI budgets](config-system.md#ai-budgets).

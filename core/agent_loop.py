@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any, List
 
 from pydantic_ai import Tool
+from pydantic_ai.exceptions import ModelHTTPError
 
 from core.ops import Op, OpScope, chat_host_path_error, registry
 from core.agent_gate import self_call_allowed, resolve_agent_tools, guild_call_denied
@@ -191,6 +192,7 @@ async def _run_agent_turn(llm, provider_config, api_messages, ctx, tool_names,
     usage = {"requests": 0, "prompt_tokens": 0, "cached_prompt_tokens": 0,
              "completion_tokens": 0, "reasoning_tokens": 0, "cost_usd": 0.0}
     sources = []
+    failure = None
 
     def add_usage(record):
         for key in ("requests", "prompt_tokens", "cached_prompt_tokens",
@@ -241,11 +243,15 @@ async def _run_agent_turn(llm, provider_config, api_messages, ctx, tool_names,
             return None
         outcome = "reply"
         return response.text
+    except BaseException as error:
+        failure = error_label(error)
+        raise
     finally:
         record_run({
             "ts": datetime.now().isoformat(timespec="seconds"),
             "guild_id": getattr(ctx.guild, "id", None),
             "channel_id": ctx.channel.id,
+            "message_id": getattr(getattr(ctx, "message", None), "id", None),
             "actor_id": ctx.author.id,
             "provider": provider_config.provider,
             "model": provider_config.model,
@@ -255,8 +261,16 @@ async def _run_agent_turn(llm, provider_config, api_messages, ctx, tool_names,
             **usage,
             "cost_source": weakest_source(sources),
             "outcome": outcome,
+            "error": failure,
             "ms": round((time.monotonic() - started) * 1000),
         }, logger)
+
+
+def error_label(error):
+    label = type(error).__name__
+    if isinstance(error, ModelHTTPError):
+        return f"{label} {error.status_code}"
+    return f"{label} from {type(error.__cause__).__name__}" if error.__cause__ else label
 
 
 def log_agentic_usage(logger, response):

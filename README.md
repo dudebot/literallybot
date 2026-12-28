@@ -230,12 +230,12 @@ asks you to confirm first. Details: [architecture](docs/architecture.md),
 
 **Measuring it.** Every AI turn appends one line to
 `logs/agent_tools/YYYY-MM-DD.jsonl`: which tools were called in what order,
-whether they worked, how many model round trips the turn took, tokens and
-cost. Never arguments or results.
+whether they worked, how many model round trips the turn took, tokens,
+cost and the type of any error. Never arguments or results.
 `venv/bin/python scripts/tool_usage.py --days 7` summarizes it per model and
 per tool, so you can tell whether a prompt or tool change made turns cheaper.
-If a provider reports no cost, it is estimated from tokens; a model the built-in
-price table does not know counts at the highest price in it.
+If a provider reports no cost, it is estimated from tokens with the `genai-prices`
+package; a model it does not know counts at a high assumed price.
 
 ## MCP server
 

@@ -3,6 +3,7 @@ python-dotenv
 beautifulsoup4
 openai
 pydantic-ai-slim[openai,anthropic]==2.5.0
+genai-prices>=0.0.69
 yt-dlp
 requests
 google-re2>=1.1

@@ -383,7 +383,7 @@ class Gpt(commands.Cog):
 
     async def _answer_within_budget(self, ctx, question: str, exempt: bool):
         pc = self.get_provider_config(ctx)
-        if is_free(pc.provider, pc.model, pc.provider_info):
+        if is_free(pc.model, pc.provider_info):
             await self._process_askgpt(ctx, question)
             return
         refusal = None if exempt else self.ledger.refusal(ctx.guild.id)

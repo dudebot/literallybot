@@ -381,7 +381,7 @@ they start are treated the same way.
 A reply starts only while spend is below every limit, so the last one can go
 over by its own cost. While it runs it holds $0.05 of the budget, which limits
 how many replies can start at once before their costs are known. Each person
-gets one reply at a time per server. Free models (OpenRouter `:free`, or a
+gets one reply at a time per server. Free models (IDs ending in `:free`, or a
 provider with `requires_api_key: false`) skip the limits and keep the
 one-at-a-time rule.
 

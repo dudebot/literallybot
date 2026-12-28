@@ -39,7 +39,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import Tool, ToolDefinition
 from pydantic_ai.usage import RequestUsage, UsageLimits
 
-from .usage import UsageRecord, is_free, set_cost, valid_usd, weakest_source
+from .usage import UsageRecord, is_free, reported_usd, set_cost, weakest_source
 
 REPORTED_USD = "reported_usd"
 
@@ -52,7 +52,7 @@ class _OpenAIChatModel(OpenAIChatModel):
         completion = raw.completion_tokens_details
         prompt_tokens = raw.prompt_tokens or 0
         details = completion.model_dump(exclude_none=True) if completion else {}
-        reported = self._reported_usd(raw)
+        reported = reported_usd(raw)
         if reported is not None:
             details[REPORTED_USD] = reported
         return RequestUsage(
@@ -64,22 +64,9 @@ class _OpenAIChatModel(OpenAIChatModel):
             details=details,
         )
 
-    @staticmethod
-    def _reported_usd(raw):
-        ticks = valid_usd(getattr(raw, "cost_in_usd_ticks", None))
-        return None if ticks is None else ticks / 10 ** 10
-
 
 class _OpenRouterModel(OpenRouterModel):
     _map_usage = _OpenAIChatModel._map_usage
-
-    @staticmethod
-    def _reported_usd(raw):
-        cost = valid_usd(raw.cost)
-        if cost is None or not raw.is_byok:
-            return cost
-        upstream = valid_usd(raw.cost_details.upstream_inference_cost) if raw.cost_details else None
-        return None if upstream is None else cost + upstream
 
 
 PROVIDER_ALIASES: Dict[str, str] = {
@@ -473,7 +460,7 @@ class LLMClient:
         return LLMResponse(text=text, provider=provider, model=model, usage=usage, raw=result)
 
     def _log_unanswered(self, provider, model, error, metadata):
-        if _was_not_billed(error) or is_free(provider, model, self.get_all_providers().get(provider, {})):
+        if _was_not_billed(error) or is_free(model, self.get_all_providers().get(provider, {})):
             return None
         return self._log_usage(UsageRecord(provider=provider, model=model, prompt_tokens=0,
                                            completion_tokens=0, total_tokens=0), metadata)
@@ -547,7 +534,9 @@ class _NullLogger:
 
 
 def _was_not_billed(error: Optional[BaseException]) -> bool:
-    if isinstance(error, (ModelHTTPError, UserError)):
+    if isinstance(error, ModelHTTPError):
+        return error.status_code != 403
+    if isinstance(error, UserError):
         return True
     while error is not None:
         if isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout)):
@@ -608,6 +597,5 @@ def _usage_from_pai(usage: Optional[RequestUsage], provider: str, model: str,
         reasoning_tokens=(getattr(usage, "details", {}) or {}).get("reasoning_tokens", 0),
         requests=getattr(usage, "requests", 1) or 1,
     )
-    set_cost(record, free=is_free(provider, model, provider_info),
-             reported=valid_usd((usage.details or {}).get(REPORTED_USD)))
+    set_cost(record, provider_info, (usage.details or {}).get(REPORTED_USD))
     return record
