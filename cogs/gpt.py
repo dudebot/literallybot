@@ -325,6 +325,7 @@ class Gpt(commands.Cog):
         baseline_messages = messages[-minimum:]
         reference_cache = {msg.id: msg for msg in messages}
         prompt = self._build_system_prompt(ctx, tool_names)
+        model_info = provider_config.provider_info.get("models", {}).get(provider_config.model, {}) or {}
         vision = model_info.get("vision") is not False
         retained = self._image_selections.get(key, ())
         refreshed = {}
@@ -356,7 +357,7 @@ class Gpt(commands.Cog):
                     and minimum < len(anchored) <= maximum):
                 extended = await render(anchored)
         sent_at = time.monotonic() if now is None else now
-        previous = self._history_windows.previous(key, sent_at, ttl)
+        previous = self._history_windows.previous(key, sent_at)
         chosen = self._history_windows.choose(baseline, extended, previous)
         selected = anchored if chosen is extended else baseline_messages
         self._image_selections[key] = selections_by_candidate[id(chosen)]
