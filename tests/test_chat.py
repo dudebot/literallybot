@@ -55,6 +55,24 @@ async def test_conversation_continues_and_keeps_its_start(world):
     assert "line 6" in prompt(world)
 
 
+async def test_server_chooses_how_much_history_is_read(world):
+    world.config.set(SERVER, "ai_history_min_messages", 2)
+    world.config.set(SERVER, "ai_history_max_messages", 5)
+    for number in range(10):
+        world.post(f"line {number}", author=SECOND)
+    await world.say(f"{ME} first")
+    assert "line 9" in prompt(world) and "line 8" not in prompt(world)
+    await world.say(f"{ME} second")
+    assert "line 9" in prompt(world)
+    await world.say(f"{ME} third")
+    assert "line 9" not in prompt(world) and "first" not in prompt(world)
+
+
+async def test_mentioned_people_are_named_to_the_model(world):
+    await world.say(f"{ME} what does <@{SECOND}> think?")
+    assert f"{SECOND}: user3" in prompt(world)
+
+
 async def test_replying_to_the_bot_works_even_if_the_message_is_not_cached(world):
     await world.say(f"{ME} hello")
     answer = world.services.sent(GENERAL)[-1]
@@ -156,13 +174,14 @@ async def test_picture_is_not_sent_to_a_model_that_cannot_see(world, image_host)
     providers["xai"]["models"]["grok-test"]["vision"] = False
     world.config.set_global("ai_providers", providers)
     assert await world.say(f"{ME} what is this", attachments=picture()) == ["model answer"]
-    assert "base64" not in prompt(world) and "[image: cat.png]" in prompt(world)
+    assert "base64" not in prompt(world) and "what is this\\n[image: cat.png]" in prompt(world)
 
 
 async def test_rejected_picture_is_retried_as_text(world, image_host):
     world.services.model_script = [400, "cannot see it"]
     assert await world.say(f"{ME} what is this", attachments=picture()) == ["cannot see it"]
     assert "base64" in prompt(world, 0) and "base64" not in prompt(world, 1)
+    assert "what is this\\n[SYSTEM] The attached image could not be processed" in prompt(world, 1)
 
 
 async def test_gpt_command_answers_once_even_when_it_mentions_the_bot(world, image_host):
