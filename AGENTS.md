@@ -17,6 +17,7 @@ and verify the result from the user’s point of view.
 - **Who may do what, the AI agent path, MCP:** [architecture](docs/architecture.md)
   and [security](docs/security.md).
 - **Logging:** [error handling](docs/error-handling.md).
+- **What must keep working:** [the spec](docs/spec.md) and [testing](docs/testing.md).
 - **Why something is the way it is:** [decision records](docs/decision-records.md).
   The newest entry wins; older ones may be marked superseded.
 
@@ -78,13 +79,16 @@ adding a tool.
 
 ## Changing code
 
-This repo has no tests and no code comments. Do not add either. A docstring
-stays only where the program shows it to someone: command help, the feature
-list and script usage.
+Run `venv/bin/python -m pytest` before restarting. The tests run the whole bot
+against a stand-in Discord and AI provider and check what a person sees; they
+prove [the spec](docs/spec.md). Never replace anything inside the bot in a test.
+A bug fix starts with a test that fails. A deliberate change of behaviour
+updates the spec line and its test together. After changing logic, run
+`scripts/mutation_test.py` and look at what it says no test noticed. Details:
+[testing](docs/testing.md).
 
-Check a change by running it and trying to break it, with throwaway scripts
-kept outside the repo and deleted afterwards. Say what you ran and what it
-printed.
+This repo has no code comments; do not add any. A docstring stays only where the
+program shows it to someone: command help, the feature list and script usage.
 
 Code changes need a restart; follow the
 [restart guide](docs/cog-development.md#restarting-tips). Startup publishes

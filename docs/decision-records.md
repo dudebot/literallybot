@@ -610,3 +610,18 @@ server out for weeks.
 now that providers report them, and the cache lifetime and cached price were
 never changed from their defaults. See
 [AI budgets](config-system.md#ai-budgets).
+
+**Tests are back, from the outside (2026-12-30).** A refactor on 2026-12-27
+deleted two variables that were still in use, and every AI reply crashed for
+three days without a word to anyone. Its checks had replaced the reply function
+with a fake. The suite deleted on 2026-12-22 would not have caught it either:
+mutation testing showed that no test ever ran the two functions that build the
+conversation, 543 possible breakages in all, because every reply test replaced
+them. Its hand-written audit of 114 breakages could not show that, since they
+were chosen to fit tests that existed. The new tests replace only the network
+and the clock. The code that caused the outage fails 25 of the 26 chat tests.
+
+A full rewrite was considered and rejected. Most of the code is small, separate
+features; the real tangle was how `cogs/gpt.py` built a conversation, which now
+lives in `core/ai_history.py`. [The spec](spec.md) records what must survive any
+later rewrite.

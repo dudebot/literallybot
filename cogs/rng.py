@@ -61,6 +61,8 @@ class RNG(commands.Cog):
             return None
         roll_count = int(match.group("rolls")) if match.group("rolls") else 1
         sides = int(match.group("sides"))
+        if roll_count < 1:
+            return "Please roll at least one die."
         if roll_count > 100:
             return "Too many dice. Please roll 100 or fewer dice."
         if not (2 <= sides <= 100):

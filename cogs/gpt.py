@@ -6,9 +6,6 @@ import logging
 import asyncio
 from weakref import WeakValueDictionary
 import os
-import re
-import time
-from collections import OrderedDict
 from typing import Dict, List, Optional, Any
 
 from core.panels import InvokerOnlyView, panel_slash_pin
@@ -18,8 +15,8 @@ from core.llm import LLMClient, PROVIDER_ALIASES, DEFAULT_PROVIDER, REASONING_LE
 from core.llm.client import DEFAULT_MAX_TOKENS
 from core.llm.usage import is_free, valid_usd
 from core.ai_budget import DAY, DEFAULT_LIMITS, LIMITS_KEY, MONTH, SpendLedger
-from core.ops import ORIGIN_COG, ORIGIN_CORE, OpContext, OpScope, registry
-from core.agent_gate import agent_universe, resolve_agent_tools, guild_call_denied
+from core.ops import ORIGIN_COG, ORIGIN_CORE, OpScope, registry
+from core.agent_gate import resolve_agent_tools, guild_call_denied
 from core.agent_loop import (run_agent_turn, log_agentic_usage,
                              build_agentic_guidance, MESSAGE_ID_GUIDANCE)
 from core.agent_gate import (
@@ -33,31 +30,12 @@ from core.agent_gate import (
 )
 from core.mcp_server import ENABLE_CONFIG_KEY, exposed_ops, resolve_mcp_tools
 
-from core.ai_history import DEFAULT_HISTORY_MAX, DEFAULT_HISTORY_MIN, HistoryWindows, history_bounds
-from core.ai_images import ImageCache, MAX_IMAGES, message_images
+from core.ai_history import (DEFAULT_HISTORY_MAX, DEFAULT_HISTORY_MIN, ChatHistory, defang,
+                             history_bounds, strip_images)
 
 PANEL_TIMEOUT = 180
 TOOL_BUDGET_VALUES = (4, 8, 12, 16)
 HISTORY_PRESETS = ((5, 10), (DEFAULT_HISTORY_MIN, DEFAULT_HISTORY_MAX), (30, 60), (50, 100), (100, 200))
-
-
-_HARNESS_MARKER = re.compile(
-    r"\[(?=\s*(?:COMMAND from|REQUEST CONTEXT|SYSTEM|msg_id:|history metadata|"
-    r"OBSERVED TOOL RESULTS))", re.IGNORECASE)
-
-
-def defang(text):
-    return _HARNESS_MARKER.sub("(", text or "")
-
-
-def strip_images(messages, note):
-    out = []
-    for m in messages:
-        if m.get("images"):
-            m = {k: v for k, v in m.items() if k != "images"}
-            m["content"] = (m.get("content") or "") + "\n" + note
-        out.append(m)
-    return out
 
 
 def guild_tool_budget(config, ctx):
@@ -88,10 +66,8 @@ class Gpt(commands.Cog):
         self.llm = LLMClient(self.bot.config, logger=self.logger, on_usage=self._charge)
         self.ledger = SpendLedger(self.bot.config, self.logger)
         self._asking = set()
-        self._history_windows = HistoryWindows()
+        self._history = ChatHistory(bot, self.logger)
         self._channel_locks = WeakValueDictionary()
-        self._image_cache = ImageCache(logger=self.logger)
-        self._image_selections = OrderedDict()
         self._reasoning_lock = asyncio.Lock()
 
     def _resolve_bot_tools(self, ctx) -> List[str]:
@@ -99,173 +75,6 @@ class Gpt(commands.Cog):
 
     def get_provider_config(self, ctx) -> Dict[str, Any]:
         return self.llm.get_provider_config(ctx)
-
-    async def _build_history(self, ctx, *, messages, reference_cache=None,
-                             vision=True, retained=(), refreshed=None, include_ids=True):
-        history = []
-        selected_by_id = {msg.id: msg for msg in messages}
-        if reference_cache is None:
-            reference_cache = dict(selected_by_id)
-
-        referenced_msgs = {}
-        reply_chain_ids = set()
-
-        for msg in messages:
-            if msg.reference and msg.reference.message_id:
-                reply_chain_ids.add(msg.reference.message_id)
-                resolved = getattr(msg.reference, "resolved", None)
-                if isinstance(resolved, discord.Message):
-                    reference_cache.setdefault(resolved.id, resolved)
-
-        if reply_chain_ids:
-            self.logger.debug(f"Found {len(reply_chain_ids)} referenced messages to fetch")
-            for ref_id in sorted(reply_chain_ids):
-                if ref_id in selected_by_id:
-                    continue
-                if ref_id not in reference_cache:
-                    try:
-                        reference_cache[ref_id] = await ctx.channel.fetch_message(ref_id)
-                    except Exception as e:
-                        self.logger.warning(f"Failed to fetch referenced message {ref_id}: {e}")
-                        reference_cache[ref_id] = None
-                if reference_cache[ref_id] is not None:
-                    referenced_msgs[ref_id] = reference_cache[ref_id]
-
-        user_mapping = {}
-        for msg in list(messages) + list(referenced_msgs.values()):
-            if include_ids and msg.author.id != self.bot.user.id:
-                user_mapping[str(msg.author.id)] = msg.author.display_name
-                mentioned_ids = [(str(user.id), user.name) for user in msg.mentions]
-                for uid, name in mentioned_ids:
-                    if uid not in user_mapping and uid != str(self.bot.user.id):
-                        member = ctx.guild.get_member(int(uid)) if ctx.guild else None
-                        user_mapping[uid] = member.display_name if member else name
-
-        all_messages_for_history = list(messages)
-
-        all_messages_for_history.extend(referenced_msgs.values())
-        all_messages_for_history.sort(key=lambda msg: msg.id)
-        if not include_ids:
-            trigger = next((msg for msg in all_messages_for_history
-                            if msg.id == ctx.message.id), None)
-            if trigger is not None:
-                all_messages_for_history.remove(trigger)
-                all_messages_for_history.append(trigger)
-        candidates = [(msg, item) for msg in sorted(all_messages_for_history, key=lambda m: m.id)
-                      for item in message_images(msg)]
-        identities = [(msg.id, item[0]) for msg, item in candidates]
-        reference = getattr(ctx.message, 'reference', None)
-        reply_id = getattr(reference, 'message_id', None)
-        required = [identity for source in (ctx.message.id, reply_id)
-                    for identity in identities if identity[0] == source]
-        required = list(dict.fromkeys(required))[:MAX_IMAGES]
-        pins = sorted(set(retained).intersection(identities).difference(required),
-                      key=identities.index)
-        slots = MAX_IMAGES - len(required)
-        selected = set(required) | set(pins[-slots:] if slots else ())
-        for identity in reversed(identities):
-            if len(selected) >= MAX_IMAGES:
-                break
-            selected.add(identity)
-        selected = selected if vision else set()
-        refreshed = refreshed if refreshed is not None else {}
-        downloads = await asyncio.gather(*(self._image_cache.get(item, msg, ctx.channel, refreshed)
-            for msg, item in candidates if (msg.id, item[0]) in selected))
-        pixels = dict(zip((identity for identity in identities if identity in selected), downloads))
-
-        reply_targets = {**selected_by_id, **referenced_msgs}
-        for msg in all_messages_for_history:
-            full_content = getattr(msg, 'content', '')
-            if msg.id in referenced_msgs and msg.author.id != self.bot.user.id:
-                full_content = '[REFERENCED MESSAGE] ' + full_content
-
-            if hasattr(msg, 'embeds') and msg.embeds:
-                embed_parts = []
-                for i, embed in enumerate(msg.embeds):
-                    embed_info = []
-
-                    if embed.author and embed.author.name and embed.url and ('twitter.com' in embed.url or 'x.com' in embed.url):
-                        embed_info.append(f"[Shared Tweet from {embed.author.name}]")
-                        if embed.description:
-                            embed_info.append(f'[Tweet: "{embed.description}"]')
-                        if embed.url:
-                            embed_info.append(f"[Tweet URL: {embed.url}]")
-                    else:
-                        if embed.title:
-                            embed_info.append(f"[Link Preview: {embed.title}]")
-                        if embed.description:
-                            desc = embed.description[:200] + "..." if len(embed.description) > 200 else embed.description
-                            embed_info.append(f'[Description: "{desc}"]')
-                        if embed.url and not embed.title:
-                            embed_info.append(f"[Link: {embed.url}]")
-                        if embed.author and embed.author.name and not ('twitter.com' in str(embed.url) or 'x.com' in str(embed.url)):
-                            embed_info.append(f"[Author: {embed.author.name}]")
-                        if embed.fields:
-                            for field in embed.fields:
-                                field_value = field.value[:100] + "..." if len(field.value) > 100 else field.value
-                                embed_info.append(f"[{field.name}: {field_value}]")
-
-                    if embed_info:
-                        embed_parts.extend(embed_info)
-
-                if embed_parts:
-                    full_content = full_content + "\n" + "\n".join(embed_parts) if full_content else "\n".join(embed_parts)
-
-            if hasattr(msg, 'attachments') and msg.attachments:
-                attachment_parts = []
-                for att in msg.attachments:
-                    if any(item[2] == str(att.url) for item in message_images(msg)):
-                        continue
-                    att_info = f"[Attachment: {att.filename}"
-                    if att.content_type:
-                        att_info += f" ({att.content_type})"
-                    att_info += f" - {att.url}]"
-                    attachment_parts.append(att_info)
-
-                if attachment_parts:
-                    full_content = full_content + "\n" + "\n".join(attachment_parts) if full_content else "\n".join(attachment_parts)
-
-            id_tag = f"[msg_id: {msg.id}] "
-
-            if msg.author.id == self.bot.user.id:
-                if include_ids or msg.id in referenced_msgs:
-                    metadata = "[history metadata, not a request] The next assistant message"
-                    if include_ids:
-                        metadata += f" is Discord message_id={msg.id}."
-                    else:
-                        metadata += "."
-                    if msg.id in referenced_msgs:
-                        metadata += " It was referenced by a reply in this history."
-                    history.append({"role": "user", "content": metadata})
-                history.append({"role": "assistant", "content": full_content})
-            else:
-                reply_context = ""
-                if hasattr(msg, 'reference') and msg.reference and msg.reference.message_id:
-                    replied_to_id = msg.reference.message_id
-                    replied_to_msg = reply_targets.get(replied_to_id)
-                    if replied_to_msg and hasattr(replied_to_msg, 'author'):
-                        reply_context = f" [replying to {replied_to_msg.author.display_name}]"
-
-                author_id = getattr(msg.author, 'id', 'unknown') if hasattr(msg, 'author') else 'unknown'
-
-                full_content = defang(full_content)
-                content = f"{id_tag}{author_id}{reply_context}: {full_content}" if include_ids else full_content
-                history.append({"role": "user", "content": content})
-            images, keys = [], []
-            for item in message_images(msg):
-                identity = (msg.id, item[0])
-                image = pixels.get(identity)
-                if identity in selected:
-                    keys.append(identity)
-                if image:
-                    images.append(image)
-                else:
-                    history[-1]['content'] += f"\n[image: {item[1]}]"
-            if images:
-                history[-1]['images'] = images
-            if keys:
-                history[-1]['_selected_images'] = keys
-        return history, user_mapping
 
     def _build_system_prompt(self, ctx, tool_names):
         personality_data = self.bot.config.get(ctx, "gpt_personality_data")
@@ -310,62 +119,6 @@ class Gpt(commands.Cog):
         prompt_parts.append("Images attached to messages are visible to you as image inputs; text like [image: name] marks an image you cannot see.")
         return "\n".join(prompt_parts)
 
-    async def _prepare_cached_history(self, ctx, provider_config, tool_names, *, now=None):
-        minimum, maximum = history_bounds(self.bot.config, ctx)
-        key = (getattr(ctx.guild, "id", "DM"), ctx.channel.id, provider_config.provider,
-               provider_config.model, tuple(tool_names))
-        checked_at = time.monotonic() if now is None else now
-        previous = self._history_windows.previous(key, checked_at)
-        messages = [msg async for msg in ctx.channel.history(
-            limit=maximum if previous else minimum,
-            before=discord.Object(id=ctx.message.id + 1))]
-        messages.sort(key=lambda msg: msg.id)
-        if not messages:
-            messages = [ctx.message]
-        baseline_messages = messages[-minimum:]
-        reference_cache = {msg.id: msg for msg in messages}
-        prompt = self._build_system_prompt(ctx, tool_names)
-        model_info = provider_config.provider_info.get("models", {}).get(provider_config.model, {}) or {}
-        vision = model_info.get("vision") is not False
-        retained = self._image_selections.get(key, ())
-        refreshed = {}
-
-        selections_by_candidate = {}
-
-        async def render(selected):
-            history, mapping = await self._build_history(
-                ctx, messages=selected, reference_cache=reference_cache,
-                vision=vision, retained=retained, refreshed=refreshed)
-            context = (
-                f"[REQUEST CONTEXT] Invoking user ID: {ctx.author.id}; "
-                f"trigger message ID: {ctx.message.id}. Respond to that message.\n"
-                "User-ID → display-name mapping: "
-                + ", ".join(f"{uid}: {defang(name)}" for uid, name in sorted(mapping.items())))
-            selections = tuple(identity for turn in history
-                               for identity in turn.pop('_selected_images', ()))
-            rendered = [{"role": "system", "content": prompt}, *history,
-                        {"role": "user", "content": context}]
-            selections_by_candidate[id(rendered)] = selections
-            return rendered
-
-        baseline = await render(baseline_messages)
-        extended = None
-        anchored = []
-        if previous:
-            anchored = [msg for msg in messages if msg.id >= previous.anchor]
-            if (anchored and anchored[0].id == previous.anchor
-                    and minimum < len(anchored) <= maximum):
-                extended = await render(anchored)
-        sent_at = time.monotonic() if now is None else now
-        previous = self._history_windows.previous(key, sent_at)
-        chosen = self._history_windows.choose(baseline, extended, previous)
-        selected = anchored if chosen is extended else baseline_messages
-        self._image_selections[key] = selections_by_candidate[id(chosen)]
-        self._image_selections.move_to_end(key)
-        while len(self._image_selections) > 256:
-            self._image_selections.popitem(last=False)
-        return chosen, key, selected[0].id, sent_at
-
     async def process_askgpt(self, ctx, question: str):
         key = (getattr(ctx.guild, "id", "DM"), ctx.channel.id)
         lock = self._channel_locks.setdefault(key, asyncio.Lock())
@@ -379,13 +132,22 @@ class Gpt(commands.Cog):
         try:
             async with lock:
                 await self._answer_within_budget(ctx, question, exempt)
+        except Exception as e:
+            self.logger.error("AI reply failed: %s", self.llm.error_details(e))
+            try:
+                await ctx.send("The AI request failed; the bot operator can find the details in the log.")
+            except discord.HTTPException as send_error:
+                self.logger.warning("Could not report the failed AI reply in channel %s: %s",
+                                    ctx.channel.id, send_error)
         finally:
             self._asking.discard(asker)
 
     async def _answer_within_budget(self, ctx, question: str, exempt: bool):
         pc = self.get_provider_config(ctx)
+        if not pc.model:
+            raise ValueError(f"No model is selected and {pc.provider} has no default model")
         if is_free(pc.model, pc.provider_info):
-            await self._process_askgpt(ctx, question)
+            await self._answer(ctx, pc, question)
             return
         refusal = None if exempt else self.ledger.refusal(ctx.guild.id)
         if refusal is not None:
@@ -395,7 +157,7 @@ class Gpt(commands.Cog):
             return
         hold = None if exempt else self.ledger.hold(ctx.guild.id)
         try:
-            await self._process_askgpt(ctx, question)
+            await self._answer(ctx, pc, question)
         finally:
             self.ledger.release(hold)
 
@@ -404,85 +166,70 @@ class Gpt(commands.Cog):
         self.ledger.charge(int(guild) if guild.isdigit() else None, usage,
                            exempt=not sender.isdigit() or is_superadmin(self.bot.config, int(sender)))
 
-    async def _process_askgpt(self, ctx, question: str):
+    async def _answer(self, ctx, provider_config, question: str):
         async with ctx.typing():
-            provider_config = self.get_provider_config(ctx)
+            response = await self._ask_model(ctx, provider_config, question)
+            if response is not None:
+                await self._send_response(ctx, response)
 
-            tool_names = self._resolve_bot_tools(ctx)
+    async def _ask_model(self, ctx, provider_config, question: str) -> Optional[str]:
+        tool_names = self._resolve_bot_tools(ctx)
+        turn = await self._history.prepare(ctx, provider_config, tool_names,
+                                           self._build_system_prompt(ctx, tool_names))
+        metadata = {
+            "service": "literallybot",
+            "sender": str(ctx.author.id),
+            "message": str(ctx.message.id),
+            "channel": str(ctx.channel.id),
+            "guild": str(ctx.guild.id) if ctx.guild else "DM"
+        }
+        tool_called = False
 
-            api_messages, history_key, anchor, sent_at = await self._prepare_cached_history(
-                ctx, provider_config, tool_names)
+        def mark_tool_called():
+            nonlocal tool_called
+            tool_called = True
 
-            metadata = {
-                "service": "literallybot",
-                "sender": str(ctx.author.id),
-                "message": str(ctx.message.id),
-                "channel": str(ctx.channel.id),
-                "guild": str(ctx.guild.id) if ctx.guild else "DM"
-            }
+        async def run(messages):
+            return await self._run_agentic(ctx, provider_config, messages, metadata, question, tool_names,
+                                           on_tool_call=mark_tool_called)
 
-            tool_called = False
+        try:
+            response = await run(turn.messages)
+        except ModelHTTPError as e:
+            if tool_called or e.status_code != 400 or not any(m.get("images") for m in turn.messages):
+                raise
+            self.logger.warning("provider rejected image input, retrying without images: %s",
+                                self.llm.error_details(e))
+            response = await run(strip_images(
+                turn.messages, "[SYSTEM] The attached image could not be processed. "
+                               "Say briefly that you could not view it."))
+        self._history.commit(turn)
+        return response
 
-            def mark_tool_called():
-                nonlocal tool_called
-                tool_called = True
-
-            async def run(messages):
-                return await self._run_agentic(ctx, provider_config, messages, metadata, question, tool_names,
-                                               on_tool_call=mark_tool_called)
-
-            try:
-                try:
-                    response = await run(api_messages)
-                except ModelHTTPError as e:
-                    if tool_called or e.status_code != 400 or not any(m.get("images") for m in api_messages):
-                        raise
-                    self.logger.warning("provider rejected image input, retrying without images: %s",
-                                        self.llm.error_details(e))
-                    api_messages = strip_images(
-                        api_messages, "[SYSTEM] The attached image could not be processed. "
-                                      "Say briefly that you could not view it.")
-                    response = await run(api_messages)
-                self._history_windows.commit(history_key, anchor, sent_at)
-                if response is None:
-                    return
-                response = sanitize_outbound_text(response)
-                stripped_eos = False
-                while response.rstrip().endswith("<|eos|>"):
-                    response = response.rstrip()[:-7].rstrip()
-                    stripped_eos = True
-                if stripped_eos and not response:
-                    self.logger.info("AI run produced only EOS residue")
-                    return
-                response = response.replace("\n\n", "\n").replace("\\n\\n", "\\n")
-
-                if not response.strip():
-                    await ctx.send("The model returned an empty response (likely spent its whole token budget thinking). Try again or ask the bot operator to lower its reasoning level in /aisettings → Models & Providers.")
-                    return
-
-                is_compliant, checked_response = self.check_message_compliance(ctx, response)
-                if not is_compliant:
-                    await ctx.send(f"I'm sorry {ctx.author.display_name}, I can't do that.")
-                    return
-
-                chunks = recursive_split(response, 2000)
-                reply_mentions = discord.AllowedMentions(
-                    users=True, roles=False, everyone=False, replied_user=True
-                )
-                for chunk in chunks:
-                    await ctx.send(chunk, allowed_mentions=reply_mentions)
-
-            except Exception as e:
-                self.logger.error("AI request to %s failed: %s", provider_config['provider'],
-                                  self.llm.error_details(e))
-                await ctx.send("The AI request failed; the bot operator can find the details in the log.")
+    async def _send_response(self, ctx, response: str):
+        response = sanitize_outbound_text(response)
+        if response.rstrip().endswith("<|eos|>"):
+            while response.rstrip().endswith("<|eos|>"):
+                response = response.rstrip()[:-7].rstrip()
+            if not response:
+                self.logger.info("AI run produced only EOS residue")
                 return
+        response = response.replace("\n\n", "\n").replace("\\n\\n", "\\n")
+        if not response.strip():
+            await ctx.send("The model returned an empty response (likely spent its whole token budget thinking). Try again or ask the bot operator to lower its reasoning level in /aisettings → Models & Providers.")
+            return
+        if "@everyone" in response or "@here" in response:
+            await ctx.send(f"I'm sorry {ctx.author.display_name}, I can't do that.")
+            return
+        allowed = discord.AllowedMentions(users=True, roles=False, everyone=False, replied_user=True)
+        for chunk in recursive_split(response, 2000):
+            await ctx.send(chunk, allowed_mentions=allowed)
 
     async def _run_agentic(self, ctx, provider_config, api_messages, metadata, question, tool_names,
                          *, on_tool_call=None) -> Optional[str]:
         return await run_agent_turn(
             self.llm, provider_config, api_messages, ctx, tool_names,
-            f"[COMMAND from user {ctx.author.id}] {question}", metadata,
+            f"[COMMAND from user {ctx.author.id}] {defang(question)}", metadata,
             guild_tool_budget(self.bot.config, ctx) if ctx.guild else 8,
             logger=self.logger, gate_check=lambda name: guild_call_denied(ctx, name),
             on_tool_call=on_tool_call, log_usage=self._log_agentic_usage,
@@ -490,12 +237,6 @@ class Gpt(commands.Cog):
 
     def _log_agentic_usage(self, response):
         log_agentic_usage(self.logger, response)
-
-    def check_message_compliance(self, ctx, message):
-        if "@everyone" in message or "@here" in message:
-            return False, message
-
-        return True, message
 
     def _do_setprovider(self, ctx, provider: str) -> str:
         config = self.bot.config
@@ -592,12 +333,14 @@ class Gpt(commands.Cog):
             return f"Cannot remove '{model_name}' - it's the default model for {provider}. Change the default first."
 
         response_lines = []
-
-        current_provider_config = self.get_provider_config(ctx)
-        if current_provider_config["provider"] == provider and current_provider_config["model"] == model_name:
-            if ctx.guild:
-                config.rem(ctx, "current_ai_model")
-                response_lines.append(f"'{model_name}' was your active model. Cleared guild model selection (will use {provider}'s default: {provider_info['default_model']})")
+        active_in = [guild_id for guild_id in config.guild_ids()
+                     if config.get(guild_id, "current_ai_model") == model_name
+                     and self.get_provider_config(guild_id).provider == provider]
+        for guild_id in active_in:
+            config.rem(guild_id, "current_ai_model")
+        if active_in:
+            response_lines.append(f"{len(active_in)} server(s) were using '{model_name}' and now use "
+                                  f"{provider}'s default: {provider_info['default_model']}")
 
         del models_dict[model_name]
         provider_info["models"] = models_dict
@@ -715,7 +458,7 @@ class Gpt(commands.Cog):
             except Exception as e:
                 self.logger.warning(f"Failed to fetch referenced message: {e}")
 
-        if should_respond:
+        if should_respond and ctx.command is not self.askgpt:
             question = cleaned_content.strip()
             if question or message.attachments or message.embeds:
                 if not ctx.guild:
@@ -785,13 +528,14 @@ class Gpt(commands.Cog):
     @commands.guild_only()
     async def askgpt(self, ctx, *, question: str = None):
         """Ask the AI a question."""
-        if not question or not question.strip():
+        question = (question or "").strip()
+        if not question and not ctx.message.attachments:
             await ctx.send(f"Usage: `{ctx.prefix}gpt <question>` — or just "
                            f"mention me.")
             return
         if not self.bot.config.get(ctx, "ai_enabled", True):
             return
-        await self.process_askgpt(ctx, question.strip())
+        await self.process_askgpt(ctx, question)
 
     @app_commands.command(name="aisettings",
                           description="Open the AI settings panel")
