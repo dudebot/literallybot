@@ -15,12 +15,13 @@ CACHE_SECONDS = 300
 MAX_CONVERSATIONS = 256
 
 _HARNESS_MARKER = re.compile(
-    r"\[(?=\s*(?:COMMAND from|REQUEST CONTEXT|SYSTEM|msg_id:|history metadata|"
-    r"OBSERVED TOOL RESULTS))", re.IGNORECASE)
+    r"[\[\uff3b](?=[\s\u200c\u200d]*(?:COMMAND from|REQUEST CONTEXT|SYSTEM|msg_id:|history metadata|"
+    r"OBSERVED TOOL RESULTS|REFERENCED MESSAGE|replying to))", re.IGNORECASE)
+_INVISIBLE = re.compile("[\u00ad\u200b\u200e\u200f\u2060-\u2064\ufeff]")
 
 
 def defang(text):
-    return _HARNESS_MARKER.sub("(", text or "")
+    return _HARNESS_MARKER.sub("(", _INVISIBLE.sub("", text or ""))
 
 
 def history_bounds(config, ctx):
@@ -73,8 +74,8 @@ def _describe_files(message):
             for file in message.attachments if str(file.url) not in pictures]
 
 
-def _message_text(message, quoted):
-    lines = [("[REFERENCED MESSAGE] " if quoted else "") + message.content]
+def _message_text(message):
+    lines = [message.content]
     for embed in message.embeds:
         lines += _describe_embed(embed)
     lines += _describe_files(message)
@@ -133,10 +134,10 @@ class ChatHistory:
         by_id = {message.id: message for message in everything}
         for message in everything:
             turns += self._render(message, message.id in quoted, by_id, pixels)
-        names = ", ".join(f"{uid}: {defang(name)}" for uid, name in sorted(self._names(ctx, messages, quoted).items()))
+        names = "\n".join(f"{uid}: {defang(name)}" for uid, name in sorted(self._names(ctx, messages, quoted).items()))
         closing = (f"[REQUEST CONTEXT] Invoking user ID: {ctx.author.id}; "
                    f"trigger message ID: {ctx.message.id}. Respond to that message.\n"
-                   f"User-ID → display-name mapping: {names}")
+                   f"User-ID → display-name mapping, one per line:\n{names}")
         return PreparedTurn(
             key, [{"role": "system", "content": system_prompt}, *turns, {"role": "user", "content": closing}],
             Conversation(messages[0].id, self.clock(), frozenset(chosen)))
@@ -194,7 +195,7 @@ class ChatHistory:
 
     def _render(self, message, quoted, by_id, pixels):
         mine = message.author.id == self.bot.user.id
-        text = _message_text(message, quoted and not mine)
+        text = _message_text(message)
         if mine:
             note = f"[history metadata, not a request] The next assistant message is Discord message_id={message.id}."
             if quoted:
@@ -202,8 +203,9 @@ class ChatHistory:
             turns = [{"role": "user", "content": note}, {"role": "assistant", "content": text}]
         else:
             target = by_id.get(message.reference.message_id) if message.reference else None
-            reply = f" [replying to {target.author.display_name}]" if target else ""
-            turns = [{"role": "user", "content": f"[msg_id: {message.id}] {message.author.id}{reply}: {defang(text)}"}]
+            reply = f" [replying to {defang(target.author.display_name)}]" if target else ""
+            label = "[REFERENCED MESSAGE] " if quoted else ""
+            turns = [{"role": "user", "content": f"[msg_id: {message.id}] {message.author.id}{reply}: {label}{defang(text)}"}]
         images = []
         for key, name, _url in message_images(message):
             if data := pixels.get((message.id, key)):

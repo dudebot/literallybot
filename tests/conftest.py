@@ -95,7 +95,7 @@ class World:
         channel = self.bot.get_channel(channel_id)
         return channel.guild.id if getattr(channel, "guild", None) else None
 
-    def post(self, content="", author=MEMBER, channel=GENERAL, reply_to=None, known_reply=True, **fields):
+    def post(self, content="", author=MEMBER, channel=GENERAL, reply_to=None, known_reply=True, nick=None, **fields):
         mentions = [dict(user_payload(uid, bot=uid == BOT_ID), member=self._member(uid, with_user=False))
                     for uid in (BOT_ID, MEMBER, SECOND) if f"<@{uid}>" in content]
         if reply_to is not None:
@@ -108,6 +108,7 @@ class World:
             payload["guild_id"] = str(guild_id)
             member = self.bot.get_guild(guild_id).get_member(author)
             payload["member"] = self._member(author, [r.id for r in member.roles[1:]], with_user=False)
+            payload["member"]["nick"] = nick
         self.bot._connection.parse_message_create(payload)
         return payload
 
